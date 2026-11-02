@@ -6,3 +6,4 @@ board:
     - name: rtl8730e
       variants:
         - name: mcuboot
+        - name: nand

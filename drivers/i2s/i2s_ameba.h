@@ -30,56 +30,48 @@ struct i2s_dma_stream {
 	const struct device *dma_dev;
 	uint32_t dma_channel;
 	struct dma_config dma_cfg;
-	uint8_t priority;
-	uint8_t src_addr_increment;
-	uint8_t dst_addr_increment;
-	int fifo_threshold;
-	struct dma_block_config blk_cfg;
-	uint8_t *buffer;
-	size_t buffer_length;
-	size_t offset;
-	volatile size_t counter;
-	int32_t timeout;
-	struct k_work_delayable timeout_work;
-	bool enabled;
 };
 
 struct i2s_ameba_stream {
 	volatile int32_t state;
 	struct i2s_config cfg;
-	uint8_t free_tx_dma_blocks;
 	bool last_block;
-	struct k_msgq in_queue;
+	/* The DMA is stopped, with two FIFOs both DMAs call back and stop it once */
+	bool dma_stopped;
 	struct k_msgq out_queue;
 };
-
-#define BUFFER_REORDER_8_24  BIT(2) /* pay attention to the paddings */
-#define BUFFER_REORDER_CH(n) n
-
-/* For <IS_REORDER_CH = 1 mode>, block size should be 384, 512, 1024 or above. */
-#define IS_REORDER_CH(reorder_mode) (reorder_mode & BIT(1))
-
-/* For <IS_REORDER_CH_8_24> mode, upper layer shall give u32-padded blocks, and word_size = 24. */
-/* The useful data bytes take the 2/3 of block_size for <IS_REORDER_CH_8_24> mode. */
-#define IS_REORDER_CH_8_24(reorder_mode) (reorder_mode & BIT(1)) && (reorder_mode & BIT(2))
-
-#define IS_REORDER_NULL(reorder_mode) !(reorder_mode & BIT(2)) && !(reorder_mode & BIT(1))
 
 /* Device run time data */
 struct i2s_ameba_data {
 	uint8_t tdmmode;
 	uint8_t fifo_num;
-	uint8_t reorder_mode;
+	/* 24 bit data is only supported with more than 4 channels */
+	bool unsupported_8_24;
 	struct i2s_ameba_stream tx;
 	struct i2s_ameba_stream rx;
-	void *tx_out_msgs[1];
-	void *rx_in_msgs[1];
-	void *tx_in_msgs[CONFIG_I2S_TX_BLOCK_COUNT];
 	void *rx_out_msgs[CONFIG_I2S_RX_BLOCK_COUNT];
+	/* RX ring, the DMA fills it and the DMA callback copies the received blocks out of it */
+	uint8_t *rx_ring;
+	uint32_t rx_rd;
+	struct dma_block_config rx_blks[CONFIG_I2S_RX_BLOCK_COUNT];
+#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
+	struct dma_block_config rx_ext_blks[CONFIG_I2S_RX_BLOCK_COUNT];
+#endif
+	/* TX ring, i2s_write() advances tx_wr and the DMA callback advances tx_rd */
+	uint8_t *tx_ring;
+	volatile uint32_t tx_wr;
+	volatile uint32_t tx_rd;
+	struct k_sem tx_free;
+	struct k_mutex tx_lock;
+	/* The TX DMA is configured for the ring from tx_rd, START only starts it */
+	bool tx_dma_ready;
+	struct dma_block_config tx_blks[CONFIG_I2S_TX_BLOCK_COUNT];
+#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
+	struct dma_block_config tx_ext_blks[CONFIG_I2S_TX_BLOCK_COUNT];
+#endif
 	struct i2s_dma_stream dma_rx;
 	struct i2s_dma_stream dma_tx;
 #if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	uint8_t dma_sw_irq;
 	struct i2s_dma_stream dma_rx_ext;
 	struct i2s_dma_stream dma_tx_ext;
 #endif

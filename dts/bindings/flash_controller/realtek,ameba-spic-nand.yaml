@@ -1,0 +1,41 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  SPI NAND flash attached to the Realtek Ameba SPIC (SPI flash controller).
+
+  The bootloader identifies the NAND, switches SPIC to its fastest IO mode
+  and unlocks all blocks before the application starts; the driver reuses
+  that state and only issues page read/program and block erase commands
+  through the ROM NAND library.
+
+  The geometry below describes the main (data) area only. The spare area
+  of each page holds the on-die ECC bytes and the bad block marker and is
+  not part of the flash address space.
+
+compatible: "realtek,ameba-spic-nand"
+
+include: base.yaml
+
+properties:
+  reg:
+    required: true
+
+  size-bytes:
+    type: int
+    required: true
+    description: Flash capacity in bytes (main area only).
+
+  erase-block-size:
+    type: int
+    required: true
+    description: |
+      Erase unit in bytes. Equivalent to the NAND block size
+      (pages-per-block * page size).
+
+  write-block-size:
+    type: int
+    required: true
+    description: |
+      Program unit in bytes. Equivalent to the NAND page main area size.
+      Must match the page size detected by the bootloader.

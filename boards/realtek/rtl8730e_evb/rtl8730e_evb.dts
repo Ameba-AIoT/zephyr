@@ -33,6 +33,19 @@
 	};
 };
 
+/*
+ * Both cores declare the idle states. Under SMP the secondary core needs them too:
+ * without them its pm_policy returns NULL, it never parks or goes offline, and CPU0
+ * cannot cluster-power-gate.
+ */
+&cpu0 {
+	cpu-power-states = <&pm_cg &pm_pg>;
+};
+
+&cpu1 {
+	cpu-power-states = <&pm_cg &pm_pg>;
+};
+
 &loguart {
 	status = "okay";
 };

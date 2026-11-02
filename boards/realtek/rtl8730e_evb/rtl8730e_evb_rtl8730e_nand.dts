@@ -1,0 +1,54 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * RTL8730E EVB with a SPI NAND boot flash. Same CA32 application domain as
+ * rtl8730e_evb.dts; only the boot flash differs.
+ */
+
+#include "rtl8730e_evb.dts"
+
+/ {
+	chosen {
+		zephyr,flash = &nand0;
+		zephyr,flash-controller = &nand0;
+	};
+};
+
+/delete-node/ &flash0;
+
+&spic {
+	nand0: nand@0 {
+		compatible = "realtek,ameba-spic-nand";
+		reg = <0x0 DT_SIZE_M(256)>;
+		size-bytes = <DT_SIZE_M(256)>;
+		erase-block-size = <DT_SIZE_K(128)>;
+		write-block-size = <DT_SIZE_K(2)>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* Block (128 KB) aligned */
+			boot_partition: partition@0 {
+				label = "bootloader";
+				reg = <0x00000000 DT_SIZE_K(256)>;
+				read-only;
+			};
+
+			/* KM0 + KM4 + CA32 application (IMG_APP_OTA1) */
+			slot0_partition: partition@40000 {
+				label = "image-0";
+				reg = <0x00040000 0x2c0000>;
+			};
+
+			/* Outside 0x40000-0x300000, fully erased by the flash tool on download */
+			storage_partition: partition@600000 {
+				label = "storage";
+				reg = <0x00600000 DT_SIZE_M(16)>;
+			};
+		};
+	};
+};

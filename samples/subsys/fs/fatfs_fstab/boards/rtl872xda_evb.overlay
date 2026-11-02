@@ -1,0 +1,32 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&spic {
+	status = "okay";
+};
+
+&storage_partition {
+	reg = <0x00250000 DT_SIZE_K(128)>;
+};
+
+/ {
+	fstab {
+		compatible = "zephyr,fstab";
+		ffs1: ffs1 {
+			compatible = "zephyr,fstab,fatfs";
+			automount;
+			disk-access;
+			mount-point = "/RAM:";
+		};
+	};
+
+	storage_disk {
+		compatible = "zephyr,flash-disk";
+		partition = <&storage_partition>;
+		disk-name = "RAM";
+		cache-size = <4096>;
+	};
+};

@@ -17,15 +17,13 @@ config DMA_AMEBA_SCATTER_GATHER
 	help
 	  Enable DMA scatter/gather support on Ameba SoC
 
-config DMA_AMEBA_LLI
-	bool "AMEBA Linked List Mode"
+config DMA_AMEBA_LLI_POOL_SIZE
+	int "Number of linked list items reserved per channel"
+	range 1 64
+	default 4
 	help
-	  This option supports data block in the form of linked lists.
-
-config DMA_AMEBA_LLI_MAX_DESC
-	int "Maximal number of available DMA descriptors"
-	default 16
-	help
-	  Reserves memory for a maximal number of descriptors
+	  A transfer of more than one block is described by a hardware linked list with one
+	  item per block. The items are statically allocated for each channel. dma_config()
+	  fails with -EINVAL when block_count is larger than this value.
 
 endif # DMA_AMEBA

@@ -4,11 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "ameba.h"
 #include "os_wrapper.h"
+#include <zephyr/kernel.h>
 #include "os_wrapper_deferred.h"
 #include <zephyr/kernel_structs.h>
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(os_if_task);
+
+/* Callers use RTOS priorities [0, RTOS_TASK_MAX_PRIORITIES - 1], higher is more
+ * urgent. They map onto Zephyr's preemptible range from its lowest application
+ * priority upwards. With fewer preemptible priorities than RTOS priorities
+ * (some tests configure 4), the most urgent ones share Zephyr priority 0.
+ */
+static int rtos_to_k_prio(uint32_t p)
+{
+	return MAX(K_LOWEST_APPLICATION_THREAD_PRIO - (int)p, 0);
+}
 
 /* Per-thread metadata stored in k_thread.custom_data. */
 struct rtos_task_meta {
@@ -76,12 +88,7 @@ int rtos_task_create(rtos_task_t *pp_handle, const char *p_name, void (*p_routin
 	k_tid_t p_thread;
 	k_thread_stack_t *p_stack;
 	struct rtos_task_meta *meta;
-	/* Zephyr priority: 0 = highest, K_IDLE_PRIO = CONFIG_NUM_PREEMPT_PRIORITIES
-	 * (reserved for idle).  Usable preemptible range is [0, MAX-1], so map
-	 * caller priority p ∈ [0, MAX-1] to Zephyr (MAX-1) - p, giving the same
-	 * MAX slots without ever landing on K_IDLE_PRIO.
-	 */
-	int switch_priority = (RTOS_TASK_MAX_PRIORITIES - 1) - priority;
+	int switch_priority = rtos_to_k_prio(priority);
 
 	if (p_routine == NULL) {
 		LOG_ERR("%s: NULL routine", __func__);
@@ -211,7 +218,7 @@ int rtos_task_priority_set(rtos_task_t p_handle, uint16_t priority)
 		return RTK_FAIL;
 	}
 
-	int switch_priority = (RTOS_TASK_MAX_PRIORITIES - 1) - priority;
+	int switch_priority = rtos_to_k_prio(priority);
 
 	if (p_handle == NULL) {
 		p_handle = k_current_get();
@@ -227,20 +234,125 @@ uint32_t rtos_task_priority_get(rtos_task_t p_handle)
 		p_handle = k_current_get();
 	}
 	int priority = k_thread_priority_get(p_handle);
-	int rtk_prio = (RTOS_TASK_MAX_PRIORITIES - 1) - priority;
 
-	/* Clamp for coop/idle threads outside [0, MAX-1]. */
-	if (rtk_prio < 0) {
-		rtk_prio = 0;
-	} else if (rtk_prio >= RTOS_TASK_MAX_PRIORITIES) {
-		rtk_prio = RTOS_TASK_MAX_PRIORITIES - 1;
-	}
-	return (uint32_t)rtk_prio;
+	/* Clamp for coop/idle threads outside the mapped range. */
+	return (uint32_t)CLAMP(K_LOWEST_APPLICATION_THREAD_PRIO - priority, 0,
+			       RTOS_TASK_MAX_PRIORITIES - 1);
 }
 
+/* Task notifications. A slot pairs a thread with a binary semaphore; it is
+ * taken the first time the thread is notified or waits, and released when the
+ * thread exits, so any thread can use them, not only rtos_task_create() ones.
+ * The semaphore's limit of 1 makes several notifications count as one, as
+ * ulTaskNotifyTake(pdTRUE, ...) does.
+ *
+ * thread_abort_hook() takes task_notify_lock under the scheduler lock, so
+ * k_sem_give() must run outside task_notify_lock. A giver pins the slot
+ * instead, which keeps it from being handed to another thread meanwhile.
+ */
+#define TASK_NOTIFY_SLOTS 8 /* threads using notifications at once */
+
+struct task_notify_slot {
+	k_tid_t thread;
+	uint32_t givers; /* rtos_task_notify_give() calls still using sem */
+	struct k_sem sem;
+};
+
+static struct task_notify_slot task_notify_slots[TASK_NOTIFY_SLOTS];
+static struct k_spinlock task_notify_lock;
+
+/* Find the thread's slot, or claim a free one. Call with task_notify_lock held. */
+static struct task_notify_slot *task_notify_slot_get(k_tid_t thread)
+{
+	struct task_notify_slot *slot = NULL;
+
+	for (int i = 0; i < ARRAY_SIZE(task_notify_slots); i++) {
+		struct task_notify_slot *s = &task_notify_slots[i];
+
+		if (s->thread == thread) {
+			return s;
+		}
+		if (slot == NULL && s->thread == NULL && s->givers == 0U) {
+			slot = s;
+		}
+	}
+	if (slot == NULL) {
+		LOG_ERR("%s: no free slot, raise TASK_NOTIFY_SLOTS", __func__);
+		return NULL;
+	}
+	slot->thread = thread;
+	k_sem_init(&slot->sem, 0, 1);
+	return slot;
+}
+
+int rtos_task_notify_give(rtos_task_t p_handle)
+{
+	struct task_notify_slot *slot;
+	k_spinlock_key_t key;
+
+	if (p_handle == NULL) {
+		return RTK_FAIL;
+	}
+
+	key = k_spin_lock(&task_notify_lock);
+	slot = task_notify_slot_get((k_tid_t)p_handle);
+	if (slot != NULL) {
+		slot->givers++;
+	}
+	k_spin_unlock(&task_notify_lock, key);
+
+	if (slot == NULL) {
+		return RTK_FAIL;
+	}
+
+	k_sem_give(&slot->sem);
+
+	key = k_spin_lock(&task_notify_lock);
+	slot->givers--;
+	k_spin_unlock(&task_notify_lock, key);
+	return RTK_SUCCESS;
+}
+
+int rtos_task_notify_take(uint32_t wait_ms)
+{
+	struct task_notify_slot *slot;
+	k_spinlock_key_t key;
+	k_timeout_t timeout;
+
+	if (rtos_critical_is_in_interrupt()) {
+		return RTK_FAIL;
+	}
+
+	/* The slot is ours and only our own exit releases it, so it needs no pin. */
+	key = k_spin_lock(&task_notify_lock);
+	slot = task_notify_slot_get(k_current_get());
+	k_spin_unlock(&task_notify_lock, key);
+	if (slot == NULL) {
+		return RTK_FAIL;
+	}
+
+	if (rtos_get_critical_state() != 0) {
+		timeout = K_NO_WAIT;
+	} else if (wait_ms == RTOS_MAX_DELAY) {
+		timeout = K_FOREVER;
+	} else {
+		timeout = K_MSEC(wait_ms);
+	}
+	return k_sem_take(&slot->sem, timeout) == 0 ? RTK_SUCCESS : RTK_FAIL;
+}
+
+/* Called by the scheduler, with its lock held, for every exiting thread. */
 void thread_abort_hook(struct k_thread *p_free)
 {
-	ARG_UNUSED(p_free);
+	k_spinlock_key_t key = k_spin_lock(&task_notify_lock);
+
+	for (int i = 0; i < ARRAY_SIZE(task_notify_slots); i++) {
+		if (task_notify_slots[i].thread == p_free) {
+			task_notify_slots[i].thread = NULL;
+			break;
+		}
+	}
+	k_spin_unlock(&task_notify_lock, key);
 }
 
 #if defined(CONFIG_THREAD_MONITOR) && defined(CONFIG_INIT_STACKS) &&                               \
@@ -286,6 +398,21 @@ char *rtos_task_name_get(rtos_task_t p_handle)
 #else
 	ARG_UNUSED(p_handle);
 	return NULL;
+#endif
+}
+
+uint32_t rtos_task_stack_size_get(rtos_task_t p_handle)
+{
+#ifdef CONFIG_THREAD_STACK_INFO
+	if (p_handle == NULL) {
+		return 0;
+	}
+
+	/* In words, as on FreeRTOS. */
+	return (uint32_t)(((k_tid_t)p_handle)->stack_info.size / sizeof(uint32_t));
+#else
+	ARG_UNUSED(p_handle);
+	return 0;
 #endif
 }
 

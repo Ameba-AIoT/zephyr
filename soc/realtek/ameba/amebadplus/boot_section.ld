@@ -16,7 +16,7 @@ ASSERT(__image2_entry_func__ == ORIGIN(RAM), "put the entry function at the star
 SECTION_PROLOGUE(.psram_image2.text.data,,)
 {
 	 __image2_backtrace_start__ = .;
-	 *(*.sramdram.only.text)
+	 *(*.sramdram.only.text*)
 	 *(.wlan.critical.text*)
 
 	 . = ALIGN (32);
@@ -29,3 +29,7 @@ SECTION_PROLOGUE(.psram_image2.text.data,,)
 	. = ALIGN (32);
 } GROUP_LINK_IN(ROMABLE_REGION)
 __image2_entry_func_load_start__ = LOADADDR(.ram_image2.entry);
+
+/* KM4 NS MSP stack region (KM4_MSP_RAM_NS in ameba_layout.ld), outside Zephyr's SRAM;
+ * lib_pmc.a keeps its sleep backup (PMC_BK) there */
+PROVIDE(__km4_msp_ram_ns_limit__ = 0x20003000);

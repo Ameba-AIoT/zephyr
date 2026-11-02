@@ -14,6 +14,7 @@
 #include <zephyr/linker/linker-defs.h>
 #include <cmsis_core.h>
 #include <zephyr/sys/barrier.h>
+#include <zephyr/spinlock.h>
 
 #include "mmu_regions.h"
 
@@ -21,8 +22,6 @@
 
 /* Set runtime MMU region sizes (linker symbols cannot be used in static initialisers). */
 extern char _image_ram_end[];
-extern char __image2_backtrace_start__[];
-extern char __image2_backtrace_end__[];
 
 void soc_prep_hook(void)
 {
@@ -88,6 +87,18 @@ static void flash_pg_ipi_handler(const void *arg)
 	}
 }
 
+/* Core1 stays isolated until soc_cpu_power_on() in z_smp_init(), i.e. after
+ * POST_KERNEL flash users such as the FatFs fstab automount, and again after
+ * cluster PG until CPU0 restarts it. An isolated core can neither take SGI#2
+ * nor report WFE standby, so there is nothing to gate.
+ */
+static bool flash_pg_core_isolated(unsigned int cpu)
+{
+	uint32_t iso = HAL_READ32(SYSTEM_CTRL_BASE_HP, REG_HSYS_HP_ISO);
+
+	return (HSYS_GET_ISO_HP_AP_CORE(iso) & BIT(cpu)) != 0U;
+}
+
 void vPortGateOtherCore(void)
 {
 	/* Acquire flash lock; key saved globally for vPortWakeOtherCore. */
@@ -106,6 +117,10 @@ void vPortGateOtherCore(void)
 	/* Send SGI#2 to the other core. */
 	unsigned int this_cpu = arch_curr_cpu()->id;
 	unsigned int other_cpu = (this_cpu + 1U) % arch_num_cpus();
+
+	if (flash_pg_core_isolated(other_cpu)) {
+		return;
+	}
 
 	gic_raise_sgi(FLASH_PG_SGI, 0ULL, (uint16_t)BIT(other_cpu));
 
@@ -176,8 +191,10 @@ void sys_arch_reboot(int type)
  * kept together with the IRQ wiring so the whole IPC bring-up lives in one
  * place and is ordered like the vendor SDK (connect/enable, then table init).
  */
-static int soc_ipc_irq_init(void)
+static int soc_pre_kernel_init(void)
 {
+	rtk_log_mutex_init();
+
 	ipc_table_init(IPCAP_DEV);
 	IRQ_CONNECT(IPC_AP_IRQ, INT_PRI_MIDDLE, IPC_INTHandler, (uint32_t)IPCAP_DEV, 0);
 	irq_enable(IPC_AP_IRQ);
@@ -189,7 +206,7 @@ static int soc_ipc_irq_init(void)
 
 	return 0;
 }
-SYS_INIT(soc_ipc_irq_init, PRE_KERNEL_2, 0);
+SYS_INIT(soc_pre_kernel_init, PRE_KERNEL_2, 0);
 
 #if CONFIG_MP_MAX_NUM_CPUS > 1
 /* Pin all SPI IRQs to Core0 (SGI/PPI target bytes are read-only in GICv2). */
@@ -209,7 +226,7 @@ static int soc_pin_spi_irqs_to_core0(void)
 
 	return 0;
 }
-/* prio 1: after soc_ipc_irq_init (prio 0), before any POST_KERNEL IRQ enable. */
+/* prio 1: after soc_pre_kernel_init (prio 0), before any POST_KERNEL IRQ enable. */
 SYS_INIT(soc_pin_spi_irqs_to_core0, PRE_KERNEL_2, 1);
 #endif /* CONFIG_MP_MAX_NUM_CPUS > 1 */
 
@@ -219,6 +236,11 @@ void soc_early_init_hook(void)
 	extern unsigned int z_clock_hw_cycles_per_sec;
 
 	z_clock_hw_cycles_per_sec = PLL_GetHBUSClk() / 2;
+
+#ifdef CONFIG_REALTEK_AMEBA_OS_WRAPPER
+	IPC_patch_function(rtos_critical_enter, rtos_critical_exit);
+	IPC_SEMDelayStub(DelayMs);
+#endif
 
 	uint32_t flash_para_addr = HAL_READ32(SYSTEM_CTRL_BASE_LP, REG_LSYS_FLASH_PARA_ADDR);
 

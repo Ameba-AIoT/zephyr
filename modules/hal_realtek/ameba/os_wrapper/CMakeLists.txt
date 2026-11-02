@@ -11,4 +11,6 @@ zephyr_library_sources(
   os_wrapper_time.c
   os_wrapper_critical.c
   os_wrapper_timer.c
+  os_wrapper_static_functions.c
+  os_wrapper_event_groups.c
 )

@@ -64,6 +64,7 @@ levels:
     adds:
       # --- driver API, no external wiring (auto-scoped by filters 1-2) ---
       - drivers.adc
+      - drivers.audio.dmic_api
       - drivers.counter.basic_api
       - drivers.dma.chan_blen_transfer
       - drivers.dma.loop_transfer
@@ -87,6 +88,15 @@ levels:
       - drivers.can.api
       - drivers.can.api.rtr
       - drivers.can.timing
+      # --- storage on the board's storage_partition ---
+      - drivers.flash.common.test_storage_partition
+      - settings.nvs
+      - settings.zms
+      # --- upstream samples that exercise SoC hardware (harness: console) ---
+      - sample.drivers.watchdog
+      - sample.smp.pi
+      - sample.smp.pktqueue
+      - sample.sensor.die_temperature_polling
       # --- loopback / SD: RUN only if the hwmap DUT declares fixtures:
       #     gpio_loopback / gpio_external_pull_down / spi_loopback /
       #     pwm_loopback / fixture_sdhc ---

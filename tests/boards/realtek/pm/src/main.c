@@ -208,12 +208,7 @@ BUILD_ASSERT(DT_SAME_NODE(DT_CHOSEN(zephyr_sram), DT_NODELABEL(sram0)),
  */
 #define PM_CREDITS_GATED_TIME    1
 #define PM_ONE_ATTEMPT_PER_SLEEP 0
-/*
- * Clock-gating is left out on AmebaSmart: forcing it makes the NP take a
- * SecureFault while the AP is gated (see solutions/amebasmart-pm), so an
- * enabled case here would take the run down rather than fail.
- */
-#define PM_COVERS_CLOCK_GATE     0
+#define PM_COVERS_CLOCK_GATE     1
 #define PM_KERNEL_DEADLINE_WAKES 1
 #else
 #define PM_CREDITS_GATED_TIME    1
@@ -460,6 +455,15 @@ static void pm_expect_sleep_cycle(enum pm_state state)
 	elapsed = k_uptime_get() - start;
 
 	pm_states_unrestrict(state);
+
+	/*
+	 * The wake ISR runs as soon as pm_state_exit_post_ops() unlocks interrupts,
+	 * which is before the exit notification. On SMP the other core is already
+	 * free to run this thread at that point, so give the sleep-driving CPU a
+	 * moment to finish the notification before reading the counters.
+	 */
+	(void)WAIT_FOR(atomic_get(&exit_count[state]) >= atomic_get(&entry_count[state]),
+		       10 * USEC_PER_MSEC, k_busy_wait(10));
 
 	entries = (int)atomic_get(&entry_count[state]);
 	exits = (int)atomic_get(&exit_count[state]);
@@ -725,6 +729,85 @@ ZTEST(realtek_pm, test_kernel_deadline_ends_the_sleep)
 }
 #endif
 
+#if PM_KERNEL_DEADLINE_WAKES && defined(CONFIG_SOC_SERIES_AMEBASMART)
+/*
+ * Latch AON_BIT_TIM_ISR with the interrupt enable off, so nothing on the LP core
+ * clears it: what the previous sleep leaves behind when its AON timer expires
+ * after something else has already woken the AP, and the LP core takes the next
+ * request before its lowest-priority AON handler has run. Returns whether the
+ * status bit is set.
+ */
+static bool aon_timer_leave_stale_pending(void)
+{
+	AONTimer_INT(DISABLE);
+	AONTimer_Setting(1);
+
+	return WAIT_FOR((HAL_READ32(SYSTEM_CTRL_BASE_LP, REG_AON_TIM_ISR) & AON_BIT_TIM_ISR) != 0U,
+			50 * USEC_PER_MSEC, k_busy_wait(100));
+}
+
+/*
+ * The kernel deadline again, but entered with a stale AON timer interrupt pending.
+ * The LP core arms the AON timer for every sleep with a deadline
+ * (ap_wakeup_timer_init()), and has to clear the stale status before enabling the
+ * interrupt: enabling it first fires the interrupt at once, before the AP has
+ * gated, and the sleep that follows is left with no wake event.
+ */
+ZTEST(realtek_pm, test_kernel_deadline_ends_the_sleep_after_stale_aon)
+{
+	static const enum pm_state states[] = {
+#if PM_COVERS_CLOCK_GATE
+		PM_STATE_SUSPEND_TO_IDLE,
+#endif
+		PM_STATE_SUSPEND_TO_RAM,
+	};
+
+	for (int i = 0; i < ARRAY_SIZE(states); i++) {
+		enum pm_state state = states[i];
+		int64_t start;
+		int64_t elapsed;
+		int entries;
+
+		zassert_true(aon_timer_leave_stale_pending(),
+			     "the AON timer status did not latch, so there is nothing stale to "
+			     "test against");
+
+		pm_counters_reset();
+		pm_states_restrict_to(state);
+
+		start = k_uptime_get();
+		k_msleep(WAKE_MS);
+		elapsed = k_uptime_get() - start;
+
+		pm_states_unrestrict(state);
+		entries = (int)atomic_get(&entry_count[state]);
+
+		zassert_true(entries >= 1,
+			     "state %d was never entered, so the sleep proves nothing", state);
+		zassert_between_inclusive(
+			(int)elapsed, WAKE_MS - 100, WAKE_MS + 600,
+			"k_msleep(%d) took %d ms in state %d entered with a stale "
+			"AON timer interrupt pending",
+			WAKE_MS, (int)elapsed, state);
+		/*
+		 * The stale interrupt wakes the AP straight back up and the idle loop
+		 * sleeps again, so the deadline is still met and only the count shows
+		 * it. Under SMP the count also includes the attempts CPU0 abandons while
+		 * CPU1 is not parked or offline, so it says nothing there.
+		 */
+		if (!IS_ENABLED(CONFIG_SMP)) {
+			zassert_equal(entries, 1,
+				      "entered state %d %d times for one k_msleep(): the stale AON "
+				      "timer interrupt ended the first sleep before the AP had "
+				      "gated",
+				      state, entries);
+		}
+
+		pm_check_resume_invariants();
+	}
+}
+#endif
+
 #if PM_HAS_WAKE_COUNTER
 ZTEST(realtek_pm, test_suspend_to_ram_counter)
 {
@@ -744,11 +827,20 @@ ZTEST(realtek_pm, test_suspend_to_ram_rtc)
  * Clock-gating, which nothing else exercises: the residency policy only picks it
  * for an idle window between its own residency and the deeper state's -- 5.0 to
  * 7.5 ms as the devicetree stands -- so nothing else ever enters it, and on the
- * TF-M split build it stayed broken for as long as it was uncovered.
+ * //ns variant it stayed broken for as long as it was uncovered. The rtc
+ * case covers the targets without a counter wake source, AmebaSmart among them.
  */
+#if PM_HAS_WAKE_COUNTER
 ZTEST(realtek_pm, test_suspend_to_idle_counter)
 {
 	counter_wake_arm();
+	pm_expect_sleep_cycle(PM_STATE_SUSPEND_TO_IDLE);
+}
+#endif
+
+ZTEST(realtek_pm, test_suspend_to_idle_rtc)
+{
+	rtc_wake_arm();
 	pm_expect_sleep_cycle(PM_STATE_SUSPEND_TO_IDLE);
 }
 #endif

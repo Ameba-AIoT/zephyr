@@ -314,6 +314,8 @@ static int littlefs_mount(struct fs_mount_t *mp)
 #define DISK_NAME "SD"
 #elif defined(CONFIG_DISK_DRIVER_MMC)
 #define DISK_NAME "SD2"
+#elif defined(CONFIG_DISK_DRIVER_FTL)
+#define DISK_NAME DT_PROP(DT_COMPAT_GET_ANY_STATUS_OKAY(zephyr_ftl_dhara), disk_name)
 #else
 #error "No disk device defined, is your board supported?"
 #endif

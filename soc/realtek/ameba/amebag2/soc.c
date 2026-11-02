@@ -115,6 +115,11 @@ void soc_early_init_hook(void)
 
 	SOC_OSC131_Enable();
 
+#ifdef CONFIG_REALTEK_AMEBA_OS_WRAPPER
+	IPC_patch_function(rtos_critical_enter, rtos_critical_exit);
+	IPC_SEMDelayStub(rtos_time_delay_ms);
+#endif
+
 	/* IPC table initialization */
 	ipc_table_init(IPCAP_DEV);
 	IRQ_CONNECT(IPC_CPU0_IRQ, INT_PRI_MIDDLE, IPC_INTHandler, (uint32_t)IPCAP_DEV, 0);

@@ -32,9 +32,6 @@ LOG_MODULE_REGISTER(dsi_ameba, CONFIG_MIPI_DSI_LOG_LEVEL);
 /* Minimum read-trigger interval guard used by the line-length sanity check. */
 #define AMEBA_DSI_RTNI      2
 
-/* 1 MHz, matches the SDK "Mhz" scaling constant. */
-#define AMEBA_DSI_MHZ       1000000UL
-
 /* Command-mode TX-done poll budget (microseconds). */
 #define AMEBA_DSI_CMD_TIMEOUT_US 20000
 /* Command-mode RX (BTA read) poll budget (microseconds). */
@@ -64,37 +61,31 @@ struct mipi_dsi_ameba_data {
 
 /*
  * Translate the panel-supplied mipi_dsi_device descriptor into the HAL
- * MIPI_InitTypeDef.  Mirrors MIPI_InitStruct_Config() from the SDK reference:
- * the LP timings (HSA/HBP/HFP) are expressed in bytes (pixels * bpp / 8) while
- * the vertical timings stay in lines, and the HS data-lane frequency is sized
- * from the full per-line bit budget plus the D-PHY escape overhead.
+ * MIPI_InitTypeDef.  Timings are passed in pixels/lines; MIPI_Init() derives
+ * the lane frequency and line time from them.
  */
 static void mipi_dsi_ameba_fill_init(struct mipi_dsi_ameba_data *data,
 				     const struct mipi_dsi_device *mdev,
 				     uint16_t frame_rate)
 {
 	MIPI_InitTypeDef *init = &data->init;
-	uint32_t bpp, vtotal, htotal_bits, overhead_bits, total_bits;
+	uint32_t htotal;
 
 	MIPI_StructInit(init);
 
 	switch (mdev->pixfmt) {
 	case MIPI_DSI_PIXFMT_RGB565:
 		init->MIPI_VideoDataFormat = MIPI_VIDEO_DATA_FORMAT_RGB565;
-		bpp = 16U;
 		break;
 	case MIPI_DSI_PIXFMT_RGB666_PACKED:
 		init->MIPI_VideoDataFormat = MIPI_VIDEO_DATA_FORMAT_RGB666_PACKED;
-		bpp = 18U;
 		break;
 	case MIPI_DSI_PIXFMT_RGB666:
 		init->MIPI_VideoDataFormat = MIPI_VIDEO_DATA_FORMAT_RGB666_LOOSELY;
-		bpp = 24U;
 		break;
 	case MIPI_DSI_PIXFMT_RGB888:
 	default:
 		init->MIPI_VideoDataFormat = MIPI_VIDEO_DATA_FORMAT_RGB888;
-		bpp = 24U;
 		break;
 	}
 
@@ -108,56 +99,24 @@ static void mipi_dsi_ameba_fill_init(struct mipi_dsi_ameba_data *data,
 	init->MIPI_LaneNum = mdev->data_lanes;
 	init->MIPI_FrameRate = frame_rate;
 
-	init->MIPI_HSA = mdev->timings.hsync * bpp / 8U;
-	if (init->MIPI_VideoModeInterface == MIPI_VIDEO_NON_BURST_MODE_WITH_SYNC_PULSES) {
-		init->MIPI_HBP = mdev->timings.hbp * bpp / 8U;
-	} else {
-		init->MIPI_HBP = (mdev->timings.hsync + mdev->timings.hbp) * bpp / 8U;
-	}
+	init->MIPI_HSA = mdev->timings.hsync;
+	init->MIPI_HBP = mdev->timings.hbp;
 	init->MIPI_HACT = mdev->timings.hactive;
-	init->MIPI_HFP = mdev->timings.hfp * bpp / 8U;
+	init->MIPI_HFP = mdev->timings.hfp;
 
 	init->MIPI_VSA = mdev->timings.vsync;
 	init->MIPI_VBP = mdev->timings.vbp;
 	init->MIPI_VACT = mdev->timings.vactive;
 	init->MIPI_VFP = mdev->timings.vfp;
 
-	/* DataLaneFreq * LaneNum = FrameRate * vtotal * (htotal_bits + overhead). */
-	vtotal = init->MIPI_VSA + init->MIPI_VBP + init->MIPI_VACT + init->MIPI_VFP;
-	htotal_bits = (mdev->timings.hsync + mdev->timings.hbp + init->MIPI_HACT +
-		       mdev->timings.hfp) * bpp;
-	overhead_bits = (AMEBA_DSI_T_LPX + AMEBA_DSI_T_HS_PREP + AMEBA_DSI_T_HS_ZERO +
-			 AMEBA_DSI_T_HS_TRAIL + AMEBA_DSI_T_HS_EXIT) * init->MIPI_LaneNum * 8U;
-	total_bits = htotal_bits + overhead_bits;
+	init->MIPI_DphyOverheadCyc = AMEBA_DSI_T_LPX + AMEBA_DSI_T_HS_PREP + AMEBA_DSI_T_HS_ZERO +
+				     AMEBA_DSI_T_HS_TRAIL + AMEBA_DSI_T_HS_EXIT;
 
-	init->MIPI_VideDataLaneFreq =
-		(uint32_t)(((uint64_t)init->MIPI_FrameRate * total_bits * vtotal) /
-			   init->MIPI_LaneNum / AMEBA_DSI_MHZ) + 20U;
-
-	init->MIPI_LineTime = (init->MIPI_VideDataLaneFreq * AMEBA_DSI_MHZ) / 8U /
-			      init->MIPI_FrameRate / vtotal;
-	init->MIPI_BllpLen = init->MIPI_LineTime / 2U;
-
-	/*
-	 * Line-length / line-time sanity guards, mirroring the SDK lcdc_mipi
-	 * reference.  A line shorter than the controller's minimum read-trigger
-	 * window, or a LineTime too short to clock one line out over the
-	 * available lanes, will not display correctly -- flag it during bring-up
-	 * rather than letting the panel come up blank.
-	 */
-	if ((mdev->timings.hsync + mdev->timings.hbp + init->MIPI_HACT +
-	     mdev->timings.hfp) < (512U + AMEBA_DSI_RTNI * 16U)) {
-		LOG_ERR("line too short (%u px); panel timing unsupported",
-			mdev->timings.hsync + mdev->timings.hbp + init->MIPI_HACT +
-			mdev->timings.hfp);
+	/* Below the controller's minimum read-trigger window the panel stays blank. */
+	htotal = init->MIPI_HSA + init->MIPI_HBP + init->MIPI_HACT + init->MIPI_HFP;
+	if (htotal < (512U + AMEBA_DSI_RTNI * 16U)) {
+		LOG_ERR("line too short (%u px); panel timing unsupported", htotal);
 	}
-	if (init->MIPI_LineTime * init->MIPI_LaneNum < total_bits / 8U) {
-		LOG_ERR("LineTime %u too short for a %u-bit line on %u lanes",
-			init->MIPI_LineTime, total_bits, init->MIPI_LaneNum);
-	}
-
-	LOG_INF("DataLaneFreq: %u Mbps, LineTime: %u", init->MIPI_VideDataLaneFreq,
-		init->MIPI_LineTime);
 }
 
 /* Poll the raw interrupt status for command-mode TX completion. */

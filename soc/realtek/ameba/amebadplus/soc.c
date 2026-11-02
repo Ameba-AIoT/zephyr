@@ -11,6 +11,10 @@
 #include <zephyr/kernel.h>
 #include <zephyr/cache.h>
 
+#ifdef CONFIG_REALTEK_AMEBA_OS_WRAPPER
+#include <os_wrapper_critical.h>
+#endif
+
 extern void SOCPS_WakeFromPG_KM4(void);
 extern void z_arm_reset(void);
 
@@ -103,6 +107,11 @@ void soc_early_init_hook(void)
 			OSC131K_Calibration(30000); /* PPM=30000=3% */ /* 7.5ms */
 		}
 	}
+
+#ifdef CONFIG_REALTEK_AMEBA_OS_WRAPPER
+	IPC_patch_function(rtos_critical_enter, rtos_critical_exit);
+	IPC_SEMDelay(DelayMs);
+#endif
 
 	/* Register IPC interrupt */
 	IRQ_CONNECT(IPC_KM4_IRQ, INT_PRI_MIDDLE, IPC_INTHandler, (uint32_t)IPCKM4_DEV, 0);

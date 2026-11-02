@@ -205,7 +205,7 @@
 			dmas = <&dma 1 12 0>, <&dma 0 14 0>, <&dma 2 13 0>, <&dma 3 15 0>;
 			dma-names = "tx", "rx", "tx_ext", "rx_ext";
 			index = <0>;
-			mclk-multiple = <128>;
+			mclk-multiple = <64>;
 			mclk-fixed-max = <0>;
 			multiio = <0>;
 			chn-len = <4>;
@@ -225,7 +225,7 @@
 			/* dmas = <&dma0 7>; */
 			/* dma-names = "tx"; */
 			index = <1>;
-			mclk-multiple = <128>;
+			mclk-multiple = <64>;
 			mclk-fixed-max = <0>;
 			multiio = <0>;
 			chn-len = <4>;

@@ -16,7 +16,7 @@ ASSERT(__image2_entry_func__ == ORIGIN(RAM), "put the entry function at the star
 SECTION_PROLOGUE(.psram_image2.text.data,,)
 {
 		__image2_backtrace_start__ = .;
-		*(*.sramdram.only.text)
+		*(*.sramdram.only.text*)
 		*(.wlan.critical.text*)
 
 		. = ALIGN (4);
@@ -32,3 +32,5 @@ __image2_entry_func_load_start__ = LOADADDR(.ram_image2.entry);
 
 /* KM4TZ NS MSP stack region limit, required by lib_pmc.a for PMC_BK address */
 PROVIDE(__km4tz_msp_ram_ns_limit__ = 0x20002400);
+/* KM4TZ NS MSP stack top, the bootloader sets MSP_NS to it */
+PROVIDE(__km4tz_msp_ram_ns__ = 0x20003000);

@@ -26,7 +26,7 @@ __km0_ipc_memory_start__ = 0x2301FD00;
        */
       . = ALIGN(4096);
       __image2_backtrace_start__ = .;
-      *(*.sramdram.only.text)
+      *(*.sramdram.only.text*)
       *(.wlan.critical.text*)
 
       /* lib_pmc.a a32_pm.o (cpu_suspend/cpu_resume/vPortBackupRegs/...) is in a

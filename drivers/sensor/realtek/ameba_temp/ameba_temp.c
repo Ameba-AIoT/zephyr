@@ -79,9 +79,9 @@ static int ameba_temp_init(const struct device *dev)
 
 	/* disable high_pt & high_wt & low_wt */
 	TM_INTConfig(TM_BIT_IMR_TM_HIGH_WT | TM_BIT_IMR_TM_LOW_WT, DISABLE);
-	TM_HighPtConfig(0x0, DISABLE);
-	TM_HighWtConfig(0x0, DISABLE);
-	TM_LowWtConfig(0x0, DISABLE);
+	TM_HighPtConfig(0x0, DISABLE, TM_DEG_C);
+	TM_HighWtConfig(0x0, DISABLE, TM_DEG_C);
+	TM_LowWtConfig(0x0, DISABLE, TM_DEG_C);
 
 	return 0;
 }

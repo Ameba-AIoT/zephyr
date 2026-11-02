@@ -26,29 +26,155 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(i2s_ameba);
 
-#define NUM_DMA_BLOCKS_RX_PREP 2
-#define MAX_TX_DMA_BLOCKS      1
-#define I2S_AMEBA_DEBUG       0
+#define I2S_AMEBA_SLOT_ALIGN 32
+
+/*
+ * The TX DMA describes the ring with one list item per slot. The slot the DMA is in tells which
+ * slots are sent, that needs two slots at least.
+ */
+BUILD_ASSERT(CONFIG_I2S_TX_BLOCK_COUNT >= 2 && CONFIG_I2S_RX_BLOCK_COUNT >= 2);
+BUILD_ASSERT(!IS_ENABLED(CONFIG_DMA_AMEBA) ||
+	     (CONFIG_I2S_TX_BLOCK_COUNT <= CONFIG_DMA_AMEBA_LLI_POOL_SIZE &&
+	      CONFIG_I2S_RX_BLOCK_COUNT <= CONFIG_DMA_AMEBA_LLI_POOL_SIZE));
+
+#define I2S_AMEBA_TX_RING(n)                                                                       \
+	static uint8_t i2s_ameba_tx_ring_##n[CONFIG_I2S_AMEBA_TX_RING_SIZE]                        \
+		__aligned(I2S_AMEBA_SLOT_ALIGN);
+
+#define I2S_AMEBA_RX_RING(n)                                                                       \
+	static uint8_t i2s_ameba_rx_ring_##n[CONFIG_I2S_AMEBA_RX_RING_SIZE]                        \
+		__aligned(I2S_AMEBA_SLOT_ALIGN);
 
 static const struct i2s_config *i2s_ameba_config_get(const struct device *dev, enum i2s_dir dir);
 static void i2s_ameba_tx_sport_fifo_empty_irq(const struct device *dev, bool enable);
 
-static inline void i2s_purge_stream_buffers(struct i2s_ameba_stream *stream,
-					    struct k_mem_slab *mem_slab,
-					    bool in_drop, bool out_drop)
+static uint8_t *i2s_ameba_tx_slot(struct i2s_ameba_data *data, uint32_t idx)
+{
+	return data->tx_ring + (idx % CONFIG_I2S_TX_BLOCK_COUNT) * data->tx.cfg.block_size;
+}
+
+static uint8_t *i2s_ameba_rx_slot(struct i2s_ameba_data *data, uint32_t idx)
+{
+	return data->rx_ring + (idx % CONFIG_I2S_RX_BLOCK_COUNT) * data->rx.cfg.block_size;
+}
+
+/*
+ * With more than 4 channels the frames are split over two FIFOs, FIFO0 takes the first 4 channels
+ * and FIFO1 the rest. A slot holds all FIFO0 data of the block, then all FIFO1 data of the block.
+ * Every sample takes 2 bytes, or 4 bytes for 24 and 32 bits.
+ */
+static bool i2s_ameba_two_fifos(const struct i2s_ameba_data *data)
+{
+	return data->fifo_num >= 2;
+}
+
+static uint32_t i2s_ameba_fifo0_part_size(const struct i2s_ameba_data *data, size_t block_size)
+{
+	return data->fifo_num == 2 ? block_size * 2 / 3 : block_size / 2;
+}
+
+/* Bytes of one frame that go to FIFO0 and to FIFO1 */
+static void i2s_ameba_frame_fifo_bytes(const struct i2s_ameba_data *data, uint32_t word_bytes,
+				       uint32_t *fifo0_bytes, uint32_t *fifo1_bytes)
+{
+	*fifo0_bytes = 4 * word_bytes;
+	*fifo1_bytes = (data->fifo_num == 2 ? 2 : 4) * word_bytes;
+}
+
+/* Copy the frames of a block into the FIFO0 part and the FIFO1 part of a slot */
+static void i2s_ameba_block_to_slot(struct i2s_ameba_data *data, uint8_t *slot, const uint8_t *src,
+				    size_t size)
+{
+	size_t block_size = data->tx.cfg.block_size;
+	uint32_t word_bytes = data->tx.cfg.word_size == 16U ? 2 : 4;
+	uint32_t fifo0_bytes, fifo1_bytes, frame_bytes;
+	uint8_t *fifo0_part = slot;
+	uint8_t *fifo1_part = slot + i2s_ameba_fifo0_part_size(data, block_size);
+
+	i2s_ameba_frame_fifo_bytes(data, word_bytes, &fifo0_bytes, &fifo1_bytes);
+	frame_bytes = fifo0_bytes + fifo1_bytes;
+	memset(slot, 0, block_size);
+	for (size_t off = 0; off + frame_bytes <= size; off += frame_bytes) {
+		memcpy(fifo0_part, src + off, fifo0_bytes);
+		memcpy(fifo1_part, src + off + fifo0_bytes, fifo1_bytes);
+		fifo0_part += fifo0_bytes;
+		fifo1_part += fifo1_bytes;
+	}
+}
+
+/*
+ * The number of slots from the one at rd to the one the DMA is in. A DMA that moves a part of a
+ * slot is at part_offset + position in the part, the slot is the address divided by the slot size.
+ */
+static uint32_t i2s_ameba_ring_slots_done(const uint8_t *ring, uint32_t pos, size_t block_size,
+					  uint32_t count, uint32_t rd)
+{
+	uint32_t cur = (pos - (uint32_t)ring) / block_size % count;
+
+	return (cur + count - rd % count) % count;
+}
+
+/*
+ * The number of slots one FIFO part has done since rd, 0 when the position cannot be read. The
+ * callback runs again with the next block, the count is a distance from rd and nothing is lost.
+ */
+static uint32_t i2s_ameba_fifo_slots_done(const struct i2s_dma_stream *dma, bool tx,
+					  const uint8_t *ring, uint32_t part_offset,
+					  size_t block_size, uint32_t count, uint32_t rd)
+{
+	struct dma_status st = {0};
+	uint32_t pos;
+
+	if (dma_get_status(dma->dma_dev, dma->dma_channel, &st) < 0) {
+		LOG_ERR("Get the position of DMA channel %u failed", dma->dma_channel);
+		return 0;
+	}
+
+	pos = tx ? st.read_position : st.write_position;
+
+	return i2s_ameba_ring_slots_done(ring, pos - part_offset, block_size, count, rd);
+}
+
+/* A slot that holds no block is zero, the DMA never sends data of an older lap */
+static void i2s_ameba_tx_slot_release(struct i2s_ameba_data *data)
+{
+	uint8_t *slot = i2s_ameba_tx_slot(data, data->tx_rd);
+
+	memset(slot, 0, data->tx.cfg.block_size);
+	sys_cache_data_flush_range(slot, data->tx.cfg.block_size);
+	data->tx_rd++;
+	k_sem_give(&data->tx_free);
+}
+
+/*
+ * No slot is taken or written. i2s_ameba_write() takes a slot with the semaphore before it moves
+ * tx_wr, tx_rd == tx_wr is true in between and the block would be lost if TX stopped then.
+ */
+static bool i2s_ameba_tx_ring_empty(struct i2s_ameba_data *data)
+{
+	return k_sem_count_get(&data->tx_free) == CONFIG_I2S_TX_BLOCK_COUNT;
+}
+
+static void i2s_ameba_tx_ring_reset(struct i2s_ameba_data *data)
+{
+	memset(data->tx_ring, 0, CONFIG_I2S_AMEBA_TX_RING_SIZE);
+	sys_cache_data_flush_range(data->tx_ring, CONFIG_I2S_AMEBA_TX_RING_SIZE);
+	data->tx_wr = 0;
+	data->tx_rd = 0;
+	data->tx_dma_ready = false;
+	k_sem_reset(&data->tx_free);
+	for (int i = 0; i < CONFIG_I2S_TX_BLOCK_COUNT; i++) {
+		k_sem_give(&data->tx_free);
+	}
+}
+
+/* Give the blocks that were received but not read back to the mem_slab */
+static void i2s_ameba_rx_queue_purge(struct i2s_ameba_stream *stream)
 {
 	void *buffer;
 
-	if (in_drop) {
-		while (k_msgq_get(&stream->in_queue, &buffer, K_NO_WAIT) == 0) {
-			k_mem_slab_free(mem_slab, buffer);
-		}
-	}
-
-	if (out_drop) {
-		while (k_msgq_get(&stream->out_queue, &buffer, K_NO_WAIT) == 0) {
-			k_mem_slab_free(mem_slab, buffer);
-		}
+	while (k_msgq_get(&stream->out_queue, &buffer, K_NO_WAIT) == 0) {
+		k_mem_slab_free(stream->cfg.mem_slab, buffer);
 	}
 }
 
@@ -67,14 +193,17 @@ uint32_t i2s_ameba_tx_fifo_empty_handler(struct device *dev)
 			goto sport_end;
 		}
 	} else if (data->fifo_num == 2 || data->fifo_num == 3) {
-		if ((SPORTx->SP_FIFO_CTRL & SP_BIT_TX_FIFO_EMPTY_INTR_0) &&
-		    ((SPORTx->SP_FIFO_CTRL & SP_BIT_TX_FIFO_EMPTY_INTR_1))) {
+		/*
+		 * The SPORT needs both FIFOs for a frame, it stops when the first one is empty. The
+		 * other one may still hold the zeros that the DMA sent after the last slot.
+		 */
+		if (SPORTx->SP_FIFO_CTRL &
+		    (SP_BIT_TX_FIFO_EMPTY_INTR_0 | SP_BIT_TX_FIFO_EMPTY_INTR_1)) {
 			/* Clear TX FIFO0 and FIFO1 irq. */
 			SPORTx->SP_INT_CTRL |= SP_INTR_CLR_0(2);
 			SPORTx->SP_INT_CTRL |= SP_INTR_CLR_1(2);
-			/* FIFO0 and FIFO1 are both empty. */
 			goto sport_end;
-		} /* else: wait for another irq end. */
+		}
 	}
 	return 0;
 
@@ -118,30 +247,39 @@ static void i2s_ameba_tx_sport_fifo_empty_irq(const struct device *dev, bool ena
 	}
 }
 
-static void i2s_tx_stream_disable(const struct device *dev, bool drop)
+static void i2s_ameba_tx_stream_stop(const struct device *dev, bool drop)
 {
 	struct i2s_ameba_data *data = dev->data;
 	struct i2s_ameba_stream *stream = &data->tx;
 	const struct i2s_ameba_cfg *cfg = dev->config;
 
-	/* Safe: called from DMA completion callback or when DMA is not running. */
-	if (dma_stop(data->dma_tx.dma_dev, data->dma_tx.dma_channel) < 0) {
-		LOG_ERR("Stop tx dma failed !!");
-	}
+	/*
+	 * With two FIFOs both DMAs call back, the DMAs are stopped once. A drop still cleans up
+	 * after a stop that waited for the SPORT FIFO-EMPTY.
+	 */
+	if (!stream->dma_stopped) {
+		stream->dma_stopped = true;
+
+		/* Safe: called from DMA completion callback or when DMA is not running. */
+		if (dma_stop(data->dma_tx.dma_dev, data->dma_tx.dma_channel) < 0) {
+			LOG_ERR("Stop tx dma failed !!");
+		}
 
 #if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	if ((data->fifo_num == 2 || data->fifo_num == 3) &&
-	    (dma_stop(data->dma_tx_ext.dma_dev, data->dma_tx_ext.dma_channel) < 0)) {
-		LOG_ERR("Stop tx ext dma failed !!");
-	}
+		if ((data->fifo_num == 2 || data->fifo_num == 3) &&
+		    (dma_stop(data->dma_tx_ext.dma_dev, data->dma_tx_ext.dma_channel) < 0)) {
+			LOG_ERR("Stop tx ext dma failed !!");
+		}
 #endif
 
-	AUDIO_SP_DmaCmd(cfg->index, DISABLE);
+		AUDIO_SP_DmaCmd(cfg->index, DISABLE);
+	} else if (!drop) {
+		return;
+	}
 
 	if (drop) {
 		AUDIO_SP_Deinit(cfg->index, SP_DIR_TX);
-		/* purge buffers queued in the stream */
-		i2s_purge_stream_buffers(stream, data->tx.cfg.mem_slab, true, true);
+		i2s_ameba_tx_ring_reset(data);
 		stream->state = I2S_STATE_READY;
 	} else {
 		LOG_DBG("DMA DONE. Wait SPORT FIFO-EMPTY.");
@@ -149,298 +287,177 @@ static void i2s_tx_stream_disable(const struct device *dev, bool drop)
 	}
 }
 
-static void i2s_rx_stream_disable(const struct device *dev, bool in_drop, bool out_drop)
+static void i2s_ameba_rx_stream_stop(const struct device *dev, bool drop)
 {
 	struct i2s_ameba_data *data = dev->data;
 	struct i2s_ameba_stream *stream = &data->rx;
 	const struct i2s_ameba_cfg *cfg = dev->config;
 
-	/* Safe: called from DMA completion callback or when DMA is not running. */
-	if (dma_stop(data->dma_rx.dma_dev, data->dma_rx.dma_channel) < 0) {
-		LOG_ERR("Stop rx dma failed !!");
-	}
+	/*
+	 * With two FIFOs both DMAs call back, the DMAs are stopped once. A drop still gives back
+	 * the received blocks after a stop that kept them, such as the one of an overrun.
+	 */
+	if (!stream->dma_stopped) {
+		stream->dma_stopped = true;
+
+		/* Safe: called from DMA completion callback or when DMA is not running. */
+		if (dma_stop(data->dma_rx.dma_dev, data->dma_rx.dma_channel) < 0) {
+			LOG_ERR("Stop rx dma failed !!");
+		}
 
 #if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	if ((data->fifo_num == 2 || data->fifo_num == 3) &&
-	    (dma_stop(data->dma_rx_ext.dma_dev, data->dma_rx_ext.dma_channel) < 0)) {
-		LOG_ERR("Stop rx ext dma failed !!");
-	}
+		if ((data->fifo_num == 2 || data->fifo_num == 3) &&
+		    (dma_stop(data->dma_rx_ext.dma_dev, data->dma_rx_ext.dma_channel) < 0)) {
+			LOG_ERR("Stop rx ext dma failed !!");
+		}
 #endif
 
-	AUDIO_SP_DmaCmd(cfg->index, DISABLE);
-	AUDIO_SP_Deinit(cfg->index, SP_DIR_RX);
-
-	/* purge buffers queued in the stream */
-	if (in_drop || out_drop) {
-		i2s_purge_stream_buffers(stream, data->rx.cfg.mem_slab, in_drop, out_drop);
-	}
-}
-
-static int i2s_ameba_tx_dequeue_next_buffer(const struct device *dev, uint8_t *blocks_queued)
-{
-	struct i2s_ameba_data *data = dev->data;
-	struct i2s_ameba_stream *stream = &data->tx;
-	void *buffer = NULL;
-	int ret = -EINVAL;
-	unsigned int key;
-
-	*blocks_queued = 0;
-
-	key = irq_lock();
-
-	/* queue additional blocks to DMA if in_queue and DMA has free blocks */
-	while (stream->free_tx_dma_blocks) {
-		/* get the next buffer from queue */
-		ret = k_msgq_get(&stream->in_queue, &buffer, K_NO_WAIT);
-		if (ret) {
-			/* in_queue is empty, no more blocks to send to DMA */
-			break;
-		}
-
-		(stream->free_tx_dma_blocks)--;
-
-		ret = k_msgq_put(&stream->out_queue, &buffer, K_NO_WAIT);
-		if (ret != 0) {
-			LOG_ERR("buffer %p -> out %p err %d", buffer, &stream->out_queue, ret);
-			break;
-		}
-
-		(*blocks_queued)++;
+		AUDIO_SP_DmaCmd(cfg->index, DISABLE);
+		AUDIO_SP_Deinit(cfg->index, SP_DIR_RX);
 	}
 
-	irq_unlock(key);
-
-	if ((ret == 0) && (*blocks_queued)) {
-		ret = (int)buffer;
-	} else {
-		ret = -EIO;
+	if (drop) {
+		i2s_ameba_rx_queue_purge(stream);
 	}
-	return ret;
 }
 
 static void i2s_ameba_dma_tx_cb(const struct device *dma_dev, void *user_data, uint32_t channel,
-			 int status)
+				int status)
 {
 	struct device *dev = user_data;
 	struct i2s_ameba_data *data = dev->data;
 	struct i2s_ameba_stream *stream = &data->tx;
-	const struct i2s_ameba_cfg *cfg = dev->config;
-	void *buffer = NULL;
-	int ret;
-	uint8_t blocks_queued;
+	uint32_t n;
 
 	if (status < 0) {
 		LOG_ERR("DMA tx is in error state.");
 		return;
 	}
 
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	int length = stream->cfg.block_size;
-	int upper_block_size = (data->fifo_num == 2) ? (length * 2 / 3) : (length / 2);
-	int bottom_block_size = (data->fifo_num == 2) ? (length / 3) : (length / 2);
+	/*
+	 * The DMA follows the ring, the slots before the one it sends from are sent.
+	 * Interrupts of several blocks may have merged into this one.
+	 */
+	n = i2s_ameba_fifo_slots_done(&data->dma_tx, true, data->tx_ring, 0, stream->cfg.block_size,
+				      CONFIG_I2S_TX_BLOCK_COUNT, data->tx_rd);
 
-	data->dma_sw_irq |= BIT(channel);
-	if (IS_REORDER_CH(data->reorder_mode) &&
-	    !((data->dma_sw_irq & BIT(data->dma_tx.dma_channel)) &&
-	      (data->dma_sw_irq) & BIT(data->dma_tx_ext.dma_channel))) {
-		LOG_DBG("TX wait for the pair dma done. (sw irq: %08x)", data->dma_sw_irq);
-		return;
+#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
+	if (i2s_ameba_two_fifos(data)) {
+		/* A slot is sent when both FIFO parts are, the slower DMA counts */
+		n = MIN(n, i2s_ameba_fifo_slots_done(
+				   &data->dma_tx_ext, true, data->tx_ring,
+				   i2s_ameba_fifo0_part_size(data, stream->cfg.block_size),
+				   stream->cfg.block_size, CONFIG_I2S_TX_BLOCK_COUNT, data->tx_rd));
 	}
-	data->dma_sw_irq &= ~(BIT(data->dma_tx.dma_channel) | BIT(data->dma_tx_ext.dma_channel));
 #endif
 
-	ret = k_msgq_get(&stream->out_queue, &buffer, K_NO_WAIT);
-	if (ret == 0) {
-		/* transmission complete. free the buffer */
-		k_mem_slab_free(stream->cfg.mem_slab, buffer);
-		(stream->free_tx_dma_blocks)++;
-	} else {
-		LOG_ERR("no buf in out_queue");
-		i2s_tx_stream_disable(dev, false);
-		return;
+	n = MIN(n, data->tx_wr - data->tx_rd);
+	while (n--) {
+		i2s_ameba_tx_slot_release(data);
 	}
 
-	if (stream->free_tx_dma_blocks > MAX_TX_DMA_BLOCKS) {
-		stream->state = I2S_STATE_ERROR;
-		LOG_ERR("free_tx_dma_blocks exceeded maximum, now %d", stream->free_tx_dma_blocks);
-		i2s_tx_stream_disable(dev, false);
-		return;
-	}
-
-	/* Received a STOP trigger, terminate TX immediately */
-	if (stream->last_block) {
-		LOG_DBG("TX STOPPED last_block set");
-		i2s_tx_stream_disable(dev, false);
-		return;
-	}
-
-	if (ret) {
-		/* k_msgq_get() returned error, and was not last_block */
-		i2s_tx_stream_disable(dev, false);
-		return;
-	}
-
-	switch (stream->state) {
-	case I2S_STATE_STOPPING:
-	case I2S_STATE_RUNNING:
-		ret = i2s_ameba_tx_dequeue_next_buffer(dev, &blocks_queued);
-		if (ret < 0) {
-			i2s_tx_stream_disable(dev, false);
-			return;
-		}
-		buffer = (void *)ret;
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-		if (IS_REORDER_CH(data->reorder_mode)) {
-			sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-			dma_reload(data->dma_tx.dma_dev, data->dma_tx.dma_channel, (uint32_t)buffer,
-				   (uint32_t)&cfg->i2s->SP_TX_FIFO_0_WR_ADDR, upper_block_size);
-			/* dma_start */
-			dma_start(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
-			dma_reload(data->dma_tx_ext.dma_dev, data->dma_tx_ext.dma_channel,
-				   (uint32_t)buffer + upper_block_size,
-				   (uint32_t)&cfg->i2s->SP_TX_FIFO_1_WR_ADDR, bottom_block_size);
-			/* dma_start */
-			dma_start(data->dma_tx_ext.dma_dev, data->dma_tx_ext.dma_channel);
-		} else {
-			sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-			dma_reload(data->dma_tx.dma_dev, data->dma_tx.dma_channel,
-				   (uint32_t)buffer,
-				   (uint32_t)&cfg->i2s->SP_TX_FIFO_0_WR_ADDR,
-				   stream->cfg.block_size);
-			/* dma_start */
-			dma_start(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
-		}
-#else
-		sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-		dma_reload(data->dma_tx.dma_dev, data->dma_tx.dma_channel, (uint32_t)buffer,
-				(uint32_t)&cfg->i2s->SP_TX_FIFO_0_WR_ADDR, stream->cfg.block_size);
-		/* dma_start */
-		dma_start(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
-#endif
-
-		if (blocks_queued || (stream->free_tx_dma_blocks < MAX_TX_DMA_BLOCKS)) {
-		} else {
-			i2s_tx_stream_disable(dev, false);
-		}
-		return;
-	case I2S_STATE_ERROR:
-		LOG_ERR("Error state in tx callback.");
-	default:
-		i2s_tx_stream_disable(dev, true);
-		return;
+	if (stream->last_block || i2s_ameba_tx_ring_empty(data) ||
+	    (stream->state != I2S_STATE_RUNNING && stream->state != I2S_STATE_STOPPING)) {
+		i2s_ameba_tx_stream_stop(dev, stream->state == I2S_STATE_ERROR);
 	}
 }
 
+/* Interleave the frames from the FIFO0 part and the FIFO1 part of a slot into a block */
+static void i2s_ameba_slot_to_block(struct i2s_ameba_data *data, uint8_t *dst, const uint8_t *slot)
+{
+	size_t block_size = data->rx.cfg.block_size;
+	uint32_t word_bytes = data->rx.cfg.word_size == 16U ? 2 : 4;
+	uint32_t fifo0_bytes, fifo1_bytes, frame_bytes;
+	const uint8_t *fifo0_part = slot;
+	const uint8_t *fifo1_part = slot + i2s_ameba_fifo0_part_size(data, block_size);
+
+	i2s_ameba_frame_fifo_bytes(data, word_bytes, &fifo0_bytes, &fifo1_bytes);
+	frame_bytes = fifo0_bytes + fifo1_bytes;
+	for (size_t off = 0; off + frame_bytes <= block_size; off += frame_bytes) {
+		memcpy(dst + off, fifo0_part, fifo0_bytes);
+		memcpy(dst + off + fifo0_bytes, fifo1_part, fifo1_bytes);
+		fifo0_part += fifo0_bytes;
+		fifo1_part += fifo1_bytes;
+	}
+}
+
+/* Copy the slot at rx_rd into a block of the slab and queue it, false when there is no room */
+static bool i2s_ameba_rx_slot_deliver(struct i2s_ameba_data *data)
+{
+	struct i2s_ameba_stream *stream = &data->rx;
+	uint8_t *slot = i2s_ameba_rx_slot(data, data->rx_rd);
+	void *buffer;
+
+	if (k_mem_slab_alloc(stream->cfg.mem_slab, &buffer, K_NO_WAIT) != 0) {
+		LOG_ERR("buffer alloc from slab %p failed", stream->cfg.mem_slab);
+		return false;
+	}
+
+	sys_cache_data_invd_range(slot, stream->cfg.block_size);
+	if (i2s_ameba_two_fifos(data)) {
+		i2s_ameba_slot_to_block(data, buffer, slot);
+	} else {
+		memcpy(buffer, slot, stream->cfg.block_size);
+	}
+	if (k_msgq_put(&stream->out_queue, &buffer, K_NO_WAIT) != 0) {
+		LOG_ERR("buffer %p -> out_queue %p failed", buffer, &stream->out_queue);
+		k_mem_slab_free(stream->cfg.mem_slab, buffer);
+		return false;
+	}
+
+	data->rx_rd++;
+	return true;
+}
+
 static void i2s_ameba_dma_rx_cb(const struct device *dma_dev, void *user_data, uint32_t channel,
-			 int status)
+				int status)
 {
 	struct device *dev = user_data;
 	struct i2s_ameba_data *data = dev->data;
 	struct i2s_ameba_stream *stream = &data->rx;
-	const struct i2s_ameba_cfg *cfg = dev->config;
-	void *buffer;
-	int ret = 0;
+	uint32_t n;
 
 	if (status < 0) {
 		LOG_ERR("DMA rx is in error state.");
 		return;
 	}
 
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	int length = stream->cfg.block_size;
-	int upper_block_size = (data->fifo_num == 2) ? (length * 2 / 3) : (length / 2);
-	int bottom_block_size = (data->fifo_num == 2) ? (length / 3) : (length / 2);
-
-	data->dma_sw_irq |= BIT(channel);
-
-	if (IS_REORDER_CH(data->reorder_mode) &&
-	    !((data->dma_sw_irq & BIT(data->dma_rx.dma_channel)) &&
-	      (data->dma_sw_irq) & BIT(data->dma_rx_ext.dma_channel))) {
-		LOG_DBG("RX wait for the pair dma done. (sw irq: %08x)", data->dma_sw_irq);
+	if (stream->state == I2S_STATE_ERROR) {
+		LOG_ERR("Error state in rx callback.");
+		i2s_ameba_rx_stream_stop(dev, true);
 		return;
 	}
-	data->dma_sw_irq &= ~(BIT(data->dma_rx.dma_channel) | BIT(data->dma_rx_ext.dma_channel));
+
+	/*
+	 * The DMA follows the ring, the slots before the one it writes to are received.
+	 * Interrupts of several blocks may have merged into this one.
+	 */
+	n = i2s_ameba_fifo_slots_done(&data->dma_rx, false, data->rx_ring, 0,
+				      stream->cfg.block_size, CONFIG_I2S_RX_BLOCK_COUNT,
+				      data->rx_rd);
+
+#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
+	if (i2s_ameba_two_fifos(data)) {
+		/* A slot is received when both FIFO parts are, the slower DMA counts */
+		n = MIN(n, i2s_ameba_fifo_slots_done(
+				   &data->dma_rx_ext, false, data->rx_ring,
+				   i2s_ameba_fifo0_part_size(data, stream->cfg.block_size),
+				   stream->cfg.block_size, CONFIG_I2S_RX_BLOCK_COUNT, data->rx_rd));
+	}
 #endif
 
-	switch (stream->state) {
-	case I2S_STATE_STOPPING:
-	case I2S_STATE_RUNNING:
-		/* retrieve buffer from input queue */
-		ret = k_msgq_get(&stream->in_queue, &buffer, K_NO_WAIT);
-		__ASSERT_NO_MSG(ret == 0);
-
-		sys_cache_data_invd_range(buffer, stream->cfg.block_size);
-		/* put buffer to output queue */
-		ret = k_msgq_put(&stream->out_queue, &buffer, K_NO_WAIT);
-		if (ret != 0) {
-			LOG_ERR("buffer %p -> out_queue %p err %d", buffer, &stream->out_queue,
-				ret);
-			i2s_rx_stream_disable(dev, false, false);
+	while (n--) {
+		if (!i2s_ameba_rx_slot_deliver(data)) {
+			i2s_ameba_rx_stream_stop(dev, false);
 			stream->state = I2S_STATE_ERROR;
 			return;
 		}
-		if (stream->state == I2S_STATE_RUNNING) {
-			/* allocate new buffer for next audio frame */
-			ret = k_mem_slab_alloc(stream->cfg.mem_slab, &buffer, K_NO_WAIT);
-			if (ret != 0) {
-				LOG_ERR("buffer alloc from slab %p err %d", stream->cfg.mem_slab,
-					ret);
-				i2s_rx_stream_disable(dev, false, false);
-				stream->state = I2S_STATE_ERROR;
-			} else {
-				/* reload DMA */
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-				if (IS_REORDER_CH(data->reorder_mode)) {
-					sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-					dma_reload(data->dma_rx.dma_dev, data->dma_rx.dma_channel,
-						   (uint32_t)&cfg->i2s->SP_RX_FIFO_0_RD_ADDR,
-						   (uint32_t)buffer, upper_block_size);
-					dma_reload(data->dma_rx_ext.dma_dev,
-						   data->dma_rx_ext.dma_channel,
-						   (uint32_t)&cfg->i2s->SP_RX_FIFO_1_RD_ADDR,
-						   (uint32_t)buffer + upper_block_size,
-						   bottom_block_size);
-				} else {
-					sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-					dma_reload(data->dma_rx.dma_dev, data->dma_rx.dma_channel,
-						   (uint32_t)&cfg->i2s->SP_RX_FIFO_0_RD_ADDR,
-						   (uint32_t)buffer, stream->cfg.block_size);
-				}
-#else
-				sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-				dma_reload(data->dma_rx.dma_dev, data->dma_rx.dma_channel,
-						(uint32_t)&cfg->i2s->SP_RX_FIFO_0_RD_ADDR,
-						(uint32_t)buffer, stream->cfg.block_size);
-#endif
-				/* put buffer in input queue */
-				ret = k_msgq_put(&stream->in_queue, &buffer, K_NO_WAIT);
-				if (ret != 0) {
-					LOG_ERR("%p -> in_queue %p err %d", buffer,
-						&stream->in_queue, ret);
-					i2s_rx_stream_disable(dev, false, false);
-					stream->state = I2S_STATE_ERROR;
-					return;
-				}
+	}
 
-				/* dma_start */
-				dma_start(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-				if (IS_REORDER_CH(data->reorder_mode)) {
-					dma_start(data->dma_rx_ext.dma_dev,
-						  data->dma_rx_ext.dma_channel);
-				}
-#endif
-			}
-		} else {
-			i2s_rx_stream_disable(dev, true, false);
-			/* Received a STOP/DRAIN trigger */
-			stream->state = I2S_STATE_READY;
-		}
-		break;
-	case I2S_STATE_ERROR:
-		LOG_ERR("Error state in rx callback.");
-		i2s_rx_stream_disable(dev, true, true);
-		break;
+	/* A STOP or DRAIN trigger ends the reception with the block that was received */
+	if (stream->state == I2S_STATE_STOPPING) {
+		i2s_ameba_rx_stream_stop(dev, false);
+		stream->state = I2S_STATE_READY;
 	}
 }
 
@@ -517,6 +534,32 @@ static int i2s_ameba_configure(const struct device *dev, enum i2s_dir dir,
 		data->tx.state = I2S_STATE_NOT_READY;
 		data->rx.state = I2S_STATE_NOT_READY;
 		return -EINVAL;
+	}
+
+	if (i2s_cfg->frame_clk_freq != 0U &&
+	    (i2s_cfg->block_size % I2S_AMEBA_SLOT_ALIGN != 0U ||
+	     (dir == I2S_DIR_TX &&
+	      i2s_cfg->block_size * CONFIG_I2S_TX_BLOCK_COUNT > CONFIG_I2S_AMEBA_TX_RING_SIZE) ||
+	     (dir == I2S_DIR_RX &&
+	      i2s_cfg->block_size * CONFIG_I2S_RX_BLOCK_COUNT > CONFIG_I2S_AMEBA_RX_RING_SIZE))) {
+		LOG_ERR("block_size %u is not a multiple of %u or the blocks exceed the ring",
+			i2s_cfg->block_size, I2S_AMEBA_SLOT_ALIGN);
+		return -EINVAL;
+	}
+
+	/*
+	 * With more than 4 channels the frames are split over two FIFOs, a block of whole frames
+	 * gives parts of 4 bytes multiples. 6 channels need 96 bytes multiples with the 32 bytes
+	 * alignment, 8 channels are fine with it.
+	 */
+	if (i2s_cfg->frame_clk_freq != 0U && i2s_cfg->channels > 4U) {
+		uint32_t frame_bytes = i2s_cfg->channels * (i2s_cfg->word_size == 16U ? 2U : 4U);
+
+		if (i2s_cfg->block_size % frame_bytes != 0U) {
+			LOG_ERR("block_size %u is not a multiple of the frame size %u",
+				i2s_cfg->block_size, frame_bytes);
+			return -EINVAL;
+		}
 	}
 
 	memcpy(&stream->cfg, i2s_cfg, sizeof(struct i2s_config));
@@ -661,13 +704,12 @@ static int i2s_ameba_configure(const struct device *dev, enum i2s_dir dir,
 	}
 #endif
 	data->fifo_num = (i2s_cfg->channels - 1) / 2;
-	data->reorder_mode = 0;
+	data->unsupported_8_24 = false;
 	if (i2s_cfg->word_size == 24U) {
 		LOG_WRN("ATTENTION: i2s_ameba only support I2S_8_24 mode!! "
 			"Data inside buffer must been padded by upper layer.");
-		data->reorder_mode |= BUFFER_REORDER_8_24;
+		data->unsupported_8_24 = !i2s_ameba_two_fifos(data);
 	}
-	data->reorder_mode |= BUFFER_REORDER_CH(data->fifo_num);
 
 	SP_InitStruct.SP_SelTDM = data->tdmmode;
 	SP_InitStruct.SP_SelFIFO = data->fifo_num;
@@ -818,8 +860,10 @@ static int i2s_ameba_configure(const struct device *dev, enum i2s_dir dir,
 #endif /* !CONFIG_SOC_SERIES_AMEBASMART */
 
 	/* Clear Software buffers for next transform. */
-	i2s_purge_stream_buffers(&data->rx, data->rx.cfg.mem_slab, 1, 1);
-	i2s_purge_stream_buffers(&data->tx, data->tx.cfg.mem_slab, 1, 1);
+	i2s_ameba_rx_queue_purge(&data->rx);
+	if (dir == I2S_DIR_TX) {
+		i2s_ameba_tx_ring_reset(data);
+	}
 
 	return 0;
 }
@@ -842,20 +886,22 @@ static const struct i2s_config *i2s_ameba_config_get(const struct device *dev, e
 	return &stream->cfg;
 }
 
-static int i2s_tx_dma_config(const struct device *dev, uint8_t *pdata, uint32_t length)
+/*
+ * Describe the part of every slot that goes to one FIFO as a cyclic list, starting with the slot
+ * of block slot_first. part_offset and part_bytes tell where the part is in a slot.
+ */
+static int i2s_ameba_tx_fifo_dma_config(const struct device *dev, struct i2s_dma_stream *i2s_dma,
+					struct dma_block_config *blks, volatile uint32_t *fifo,
+					uint32_t slot_first, uint32_t part_offset,
+					uint32_t part_bytes)
 {
 	struct i2s_ameba_data *data = dev->data;
-	const struct i2s_ameba_cfg *cfg = dev->config;
-	struct i2s_dma_stream *i2s_dma = NULL;
-
-	i2s_dma = &data->dma_tx;
 	uint32_t handshake_index = i2s_dma->dma_cfg.dma_slot;
 
 	memset(&i2s_dma->dma_cfg, 0, sizeof(struct dma_config));
-	memset(&i2s_dma->blk_cfg, 0, sizeof(struct dma_block_config));
-	i2s_dma->dma_cfg.head_block = &i2s_dma->blk_cfg;
+	memset(blks, 0, CONFIG_I2S_TX_BLOCK_COUNT * sizeof(*blks));
+	i2s_dma->dma_cfg.head_block = &blks[0];
 
-	i2s_dma->blk_cfg.dest_address = (uint32_t)&cfg->i2s->SP_TX_FIFO_0_WR_ADDR;
 	i2s_dma->dma_cfg.dma_slot = handshake_index;
 	i2s_dma->dma_cfg.dma_callback = i2s_ameba_dma_tx_cb;
 
@@ -865,33 +911,25 @@ static int i2s_tx_dma_config(const struct device *dev, uint8_t *pdata, uint32_t 
 	i2s_dma->dma_cfg.source_handshake = 1;
 	i2s_dma->dma_cfg.dest_handshake = 0;
 	i2s_dma->dma_cfg.channel_priority = 1;
-	i2s_dma->dma_cfg.cyclic = 0;
+	i2s_dma->dma_cfg.cyclic = 1;
 
-	/* Cofigure GDMA transfer */
-	/* 24bits or 16bits mode */
-	if (((length & 0x03) == 0) && (((uint32_t)(pdata) & 0x03) == 0)) {
-		/* 4-bytes aligned, move 4 bytes each transfer */
-		i2s_dma->dma_cfg.source_burst_length = 4;
-		i2s_dma->dma_cfg.source_data_size = 4;
-		i2s_dma->blk_cfg.block_size = length;
-	} else if (((length & 0x01) == 0) && (((uint32_t)(pdata) & 0x01) == 0)) {
-		/* 2-bytes aligned, move 2 bytes each transfer */
-		i2s_dma->dma_cfg.source_burst_length = 8;
-		i2s_dma->dma_cfg.source_data_size = 2;
-		i2s_dma->blk_cfg.block_size = length;
-	} else {
-		LOG_ERR("Alignment Err.");
-		return -EINVAL;
+	/* The parts and the slots are multiples of 4 bytes, move 4 bytes */
+	i2s_dma->dma_cfg.source_burst_length = 4;
+	i2s_dma->dma_cfg.source_data_size = 4;
+
+	i2s_dma->dma_cfg.block_count = CONFIG_I2S_TX_BLOCK_COUNT;
+	for (uint32_t i = 0; i < CONFIG_I2S_TX_BLOCK_COUNT; i++) {
+		struct dma_block_config *blk = &blks[i];
+
+		blk->source_address =
+			(uint32_t)i2s_ameba_tx_slot(data, slot_first + i) + part_offset;
+		blk->dest_address = (uint32_t)fifo;
+		blk->block_size = part_bytes;
+		blk->source_addr_adj = DMA_ADDR_ADJ_INCREMENT;
+		blk->dest_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
+		blk->next_block = i + 1 < CONFIG_I2S_TX_BLOCK_COUNT ? &blks[i + 1] : NULL;
 	}
 
-	i2s_dma->dma_cfg.block_count = 1;
-	i2s_dma->blk_cfg.source_address = (uint32_t)pdata;
-	i2s_dma->blk_cfg.source_addr_adj = DMA_ADDR_ADJ_INCREMENT;
-	i2s_dma->blk_cfg.dest_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
-	i2s_dma->blk_cfg.source_reload_en = 0;
-	i2s_dma->blk_cfg.dest_reload_en = 0;
-	i2s_dma->blk_cfg.flow_control_mode = 0;
-
 	i2s_dma->dma_cfg.dest_data_size = 4;
 	i2s_dma->dma_cfg.dest_burst_length = 4;
 	i2s_dma->dma_cfg.user_data = (void *)dev;
@@ -899,135 +937,59 @@ static int i2s_tx_dma_config(const struct device *dev, uint8_t *pdata, uint32_t 
 	return dma_config(i2s_dma->dma_dev, i2s_dma->dma_channel, &i2s_dma->dma_cfg);
 }
 
-static int i2s_rx_dma_config(const struct device *dev, uint8_t *pdata, uint32_t length)
+/* The DMA sends the slots of the ring in a cycle, starting with the slot of block slot_first */
+static int i2s_ameba_tx_ring_dma_setup(const struct device *dev, uint32_t slot_first)
 {
 	struct i2s_ameba_data *data = dev->data;
 	const struct i2s_ameba_cfg *cfg = dev->config;
-	struct i2s_dma_stream *i2s_dma = NULL;
+	uint32_t length = data->tx.cfg.block_size;
 
-	i2s_dma = &data->dma_rx;
-	uint32_t handshake_index = i2s_dma->dma_cfg.dma_slot;
-
-	memset(&i2s_dma->dma_cfg, 0, sizeof(struct dma_config));
-	memset(&i2s_dma->blk_cfg, 0, sizeof(struct dma_block_config));
-	i2s_dma->dma_cfg.head_block = &i2s_dma->blk_cfg;
-
-	i2s_dma->blk_cfg.source_address = (uint32_t)&cfg->i2s->SP_RX_FIFO_0_RD_ADDR;
-	i2s_dma->dma_cfg.dma_slot = handshake_index;
-	i2s_dma->dma_cfg.dma_callback = i2s_ameba_dma_rx_cb;
-
-	i2s_dma->dma_cfg.channel_direction = PERIPHERAL_TO_MEMORY;
-	i2s_dma->dma_cfg.complete_callback_en = 1;
-	i2s_dma->dma_cfg.error_callback_dis = 1;
-	i2s_dma->dma_cfg.source_handshake = 0;
-	i2s_dma->dma_cfg.dest_handshake = 1;
-	i2s_dma->dma_cfg.channel_priority = 1;
-	i2s_dma->dma_cfg.cyclic = 0;
-
-	i2s_dma->dma_cfg.source_burst_length = 8;
-	i2s_dma->dma_cfg.source_data_size = 4;
-	i2s_dma->blk_cfg.block_size = length;
-
-	i2s_dma->dma_cfg.block_count = 1;
-	i2s_dma->blk_cfg.dest_address = (uint32_t)pdata;
-	i2s_dma->blk_cfg.source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
-	i2s_dma->blk_cfg.dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
-	i2s_dma->blk_cfg.source_reload_en = 0;
-	i2s_dma->blk_cfg.dest_reload_en = 0;
-	i2s_dma->blk_cfg.flow_control_mode = 0;
-
-	i2s_dma->dma_cfg.dest_data_size = 4;
-	i2s_dma->dma_cfg.dest_burst_length = 8;
-	i2s_dma->dma_cfg.user_data = (void *)dev;
-
-	return dma_config(i2s_dma->dma_dev, i2s_dma->dma_channel, &i2s_dma->dma_cfg);
-}
+	if (!i2s_ameba_two_fifos(data)) {
+		return i2s_ameba_tx_fifo_dma_config(dev, &data->dma_tx, data->tx_blks,
+						    &cfg->i2s->SP_TX_FIFO_0_WR_ADDR, slot_first, 0,
+						    length);
+	}
 
 #if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-static int i2s_tx_dma_pair_config(const struct device *dev, uint8_t *pdata, uint32_t length)
-{
-	struct i2s_ameba_data *data = dev->data;
-	const struct i2s_ameba_cfg *cfg = dev->config;
-	struct i2s_dma_stream *i2s_dma = NULL;
-	struct i2s_dma_stream *i2s_dma_ext = NULL;
-	int ret = 0;
+	uint32_t fifo0_part_bytes = i2s_ameba_fifo0_part_size(data, length);
+	uint32_t fifo1_part_bytes = length - fifo0_part_bytes;
+	int ret = i2s_ameba_tx_fifo_dma_config(dev, &data->dma_tx, data->tx_blks,
+					       &cfg->i2s->SP_TX_FIFO_0_WR_ADDR, slot_first, 0,
+					       fifo0_part_bytes);
 
-	i2s_dma = &data->dma_tx;
-	uint32_t handshake_index = i2s_dma->dma_cfg.dma_slot;
-
-	memset(&i2s_dma->dma_cfg, 0, sizeof(struct dma_config));
-	memset(&i2s_dma->blk_cfg, 0, sizeof(struct dma_block_config));
-	i2s_dma->dma_cfg.head_block = &i2s_dma->blk_cfg;
-
-	i2s_dma->blk_cfg.dest_address = (uint32_t)&cfg->i2s->SP_TX_FIFO_0_WR_ADDR;
-	i2s_dma->dma_cfg.dma_slot = handshake_index;
-	i2s_dma->dma_cfg.dma_callback = i2s_ameba_dma_tx_cb;
-
-	i2s_dma->dma_cfg.channel_direction = MEMORY_TO_PERIPHERAL;
-	i2s_dma->dma_cfg.complete_callback_en = 1;
-	i2s_dma->dma_cfg.error_callback_dis = 1;
-	i2s_dma->dma_cfg.source_handshake = 1;
-	i2s_dma->dma_cfg.dest_handshake = 0;
-	i2s_dma->dma_cfg.channel_priority = 1;
-	i2s_dma->dma_cfg.cyclic = 0;
-
-	/* Cofigure GDMA transfer */
-	i2s_dma->dma_cfg.source_burst_length = 4;
-	i2s_dma->dma_cfg.source_data_size = 1;
-	i2s_dma->blk_cfg.block_size = (data->fifo_num == 2) ? (length * 2 / 3) : (length / 2);
-
-	i2s_dma->dma_cfg.block_count = 1;
-	i2s_dma->blk_cfg.source_address = (uint32_t)pdata;
-	i2s_dma->blk_cfg.source_addr_adj = DMA_ADDR_ADJ_INCREMENT;
-	i2s_dma->blk_cfg.dest_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
-	i2s_dma->blk_cfg.source_reload_en = 0;
-	i2s_dma->blk_cfg.dest_reload_en = 0;
-	i2s_dma->blk_cfg.flow_control_mode = 0;
-
-	i2s_dma->dma_cfg.dest_data_size = 4;
-	i2s_dma->dma_cfg.dest_burst_length = 4;
-	i2s_dma->dma_cfg.user_data = (void *)dev;
-
-	i2s_dma_ext = &data->dma_tx_ext;
-	uint32_t handshake_index_ext = i2s_dma_ext->dma_cfg.dma_slot;
-
-	memcpy(&i2s_dma_ext->dma_cfg, &i2s_dma->dma_cfg, sizeof(struct dma_config));
-	i2s_dma_ext->dma_cfg.head_block = &i2s_dma_ext->blk_cfg;
-	memcpy(&i2s_dma_ext->blk_cfg, &i2s_dma->blk_cfg, sizeof(struct dma_block_config));
-	i2s_dma_ext->blk_cfg.dest_address = (uint32_t)&cfg->i2s->SP_TX_FIFO_1_WR_ADDR;
-	i2s_dma_ext->dma_cfg.dma_slot = handshake_index_ext;
-	i2s_dma_ext->blk_cfg.block_size = (data->fifo_num == 2) ? (length / 3) : (length / 2);
-	i2s_dma_ext->blk_cfg.source_address = (uint32_t)pdata + i2s_dma->blk_cfg.block_size;
-
-	ret = dma_config(i2s_dma->dma_dev, i2s_dma->dma_channel, &i2s_dma->dma_cfg);
 	if (ret < 0) {
 		LOG_ERR("Config TX DMA failed!");
 		return ret;
 	}
-	ret = dma_config(i2s_dma_ext->dma_dev, i2s_dma_ext->dma_channel, &i2s_dma_ext->dma_cfg);
+
+	ret = i2s_ameba_tx_fifo_dma_config(dev, &data->dma_tx_ext, data->tx_ext_blks,
+					   &cfg->i2s->SP_TX_FIFO_1_WR_ADDR, slot_first,
+					   fifo0_part_bytes, fifo1_part_bytes);
 	if (ret < 0) {
 		LOG_ERR("Config TX DMA EXT failed!");
-		return ret;
 	}
 	return ret;
+#else
+	return -ENOTSUP;
+#endif
 }
 
-static int i2s_rx_dma_pair_config(const struct device *dev, uint8_t *pdata, uint32_t length)
+/*
+ * Describe the part of every slot that one FIFO fills as a cyclic list, starting with the slot of
+ * block slot_first. part_offset and part_bytes tell where the part is in a slot.
+ */
+static int i2s_ameba_rx_fifo_dma_config(const struct device *dev, struct i2s_dma_stream *i2s_dma,
+					struct dma_block_config *blks,
+					const volatile uint32_t *fifo, uint32_t slot_first,
+					uint32_t part_offset, uint32_t part_bytes)
 {
 	struct i2s_ameba_data *data = dev->data;
-	const struct i2s_ameba_cfg *cfg = dev->config;
-	struct i2s_dma_stream *i2s_dma = NULL;
-	struct i2s_dma_stream *i2s_dma_ext = NULL;
-	int ret = 0;
-
-	i2s_dma = &data->dma_rx;
 	uint32_t handshake_index = i2s_dma->dma_cfg.dma_slot;
 
 	memset(&i2s_dma->dma_cfg, 0, sizeof(struct dma_config));
-	memset(&i2s_dma->blk_cfg, 0, sizeof(struct dma_block_config));
-	i2s_dma->dma_cfg.head_block = &i2s_dma->blk_cfg;
+	memset(blks, 0, CONFIG_I2S_RX_BLOCK_COUNT * sizeof(*blks));
+	i2s_dma->dma_cfg.head_block = &blks[0];
 
-	i2s_dma->blk_cfg.source_address = (uint32_t)&cfg->i2s->SP_RX_FIFO_0_RD_ADDR;
 	i2s_dma->dma_cfg.dma_slot = handshake_index;
 	i2s_dma->dma_cfg.dma_callback = i2s_ameba_dma_rx_cb;
 
@@ -1037,104 +999,106 @@ static int i2s_rx_dma_pair_config(const struct device *dev, uint8_t *pdata, uint
 	i2s_dma->dma_cfg.source_handshake = 0;
 	i2s_dma->dma_cfg.dest_handshake = 1;
 	i2s_dma->dma_cfg.channel_priority = 1;
-	i2s_dma->dma_cfg.cyclic = 0;
+	i2s_dma->dma_cfg.cyclic = 1;
 
 	i2s_dma->dma_cfg.source_burst_length = 8;
 	i2s_dma->dma_cfg.source_data_size = 4;
-	i2s_dma->blk_cfg.block_size = (data->fifo_num == 2) ? (length * 2 / 3) : (length / 2);
 
-	i2s_dma->dma_cfg.block_count = 1;
-	i2s_dma->blk_cfg.dest_address = (uint32_t)pdata;
-	i2s_dma->blk_cfg.source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
-	i2s_dma->blk_cfg.dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
-	i2s_dma->blk_cfg.source_reload_en = 0;
-	i2s_dma->blk_cfg.dest_reload_en = 0;
-	i2s_dma->blk_cfg.flow_control_mode = 0;
+	i2s_dma->dma_cfg.block_count = CONFIG_I2S_RX_BLOCK_COUNT;
+	for (uint32_t i = 0; i < CONFIG_I2S_RX_BLOCK_COUNT; i++) {
+		struct dma_block_config *blk = &blks[i];
+
+		blk->source_address = (uint32_t)fifo;
+		blk->dest_address = (uint32_t)i2s_ameba_rx_slot(data, slot_first + i) + part_offset;
+		blk->block_size = part_bytes;
+		blk->source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
+		blk->dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
+		blk->next_block = i + 1 < CONFIG_I2S_RX_BLOCK_COUNT ? &blks[i + 1] : NULL;
+	}
 
 	i2s_dma->dma_cfg.dest_data_size = 4;
 	i2s_dma->dma_cfg.dest_burst_length = 8;
 	i2s_dma->dma_cfg.user_data = (void *)dev;
 
-	i2s_dma_ext = &data->dma_rx_ext;
-	memcpy(&i2s_dma_ext->dma_cfg, &i2s_dma->dma_cfg, sizeof(struct dma_config));
-	i2s_dma_ext->dma_cfg.head_block = &i2s_dma_ext->blk_cfg;
-	memcpy(&i2s_dma_ext->blk_cfg, &i2s_dma->blk_cfg, sizeof(struct dma_block_config));
-	i2s_dma_ext->blk_cfg.source_address = (uint32_t)&cfg->i2s->SP_RX_FIFO_1_RD_ADDR;
-	i2s_dma_ext->dma_cfg.dma_slot = data->dma_rx.dma_cfg.dma_slot1;
-	i2s_dma_ext->blk_cfg.block_size = (data->fifo_num == 2) ? (length / 3) : (length / 2);
-	i2s_dma_ext->blk_cfg.dest_address = (uint32_t)pdata + i2s_dma->blk_cfg.block_size;
+	return dma_config(i2s_dma->dma_dev, i2s_dma->dma_channel, &i2s_dma->dma_cfg);
+}
 
-	ret = dma_config(i2s_dma->dma_dev, i2s_dma->dma_channel, &i2s_dma->dma_cfg);
+/* The DMA fills the slots of the ring in a cycle, starting with the slot of block slot_first */
+static int i2s_ameba_rx_ring_dma_setup(const struct device *dev, uint32_t slot_first)
+{
+	struct i2s_ameba_data *data = dev->data;
+	const struct i2s_ameba_cfg *cfg = dev->config;
+	uint32_t length = data->rx.cfg.block_size;
+
+	if (!i2s_ameba_two_fifos(data)) {
+		return i2s_ameba_rx_fifo_dma_config(dev, &data->dma_rx, data->rx_blks,
+						    &cfg->i2s->SP_RX_FIFO_0_RD_ADDR, slot_first, 0,
+						    length);
+	}
+
+#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
+	uint32_t fifo0_part_bytes = i2s_ameba_fifo0_part_size(data, length);
+	uint32_t fifo1_part_bytes = length - fifo0_part_bytes;
+	int ret = i2s_ameba_rx_fifo_dma_config(dev, &data->dma_rx, data->rx_blks,
+					       &cfg->i2s->SP_RX_FIFO_0_RD_ADDR, slot_first, 0,
+					       fifo0_part_bytes);
+
 	if (ret < 0) {
 		LOG_ERR("Config RX DMA failed!");
 		return ret;
 	}
-	ret = dma_config(i2s_dma_ext->dma_dev, i2s_dma_ext->dma_channel, &i2s_dma_ext->dma_cfg);
+
+	ret = i2s_ameba_rx_fifo_dma_config(dev, &data->dma_rx_ext, data->rx_ext_blks,
+					   &cfg->i2s->SP_RX_FIFO_1_RD_ADDR, slot_first,
+					   fifo0_part_bytes, fifo1_part_bytes);
 	if (ret < 0) {
 		LOG_ERR("Config RX DMA EXT failed!");
-		return ret;
 	}
 	return ret;
-}
+#else
+	return -ENOTSUP;
 #endif
+}
 
-static int i2s_tx_stream_start(const struct device *dev)
+static int i2s_ameba_tx_stream_start(const struct device *dev)
 {
-	int ret = 0;
-	void *buffer;
 	struct i2s_ameba_data *data = dev->data;
-	struct i2s_ameba_stream *stream = &data->tx;
 	const struct i2s_ameba_cfg *cfg = dev->config;
 
-	/* retrieve buffer from input queue */
-	ret = k_msgq_get(&stream->in_queue, &buffer, K_NO_WAIT);
-
-	if (ret != 0) {
+	if (data->tx_rd == data->tx_wr) {
 		LOG_ERR("No buffer in input queue to start");
 		return -EIO;
 	}
 
-	/* Driver keeps track of how many DMA blocks can be loaded to the DMA */
-	stream->free_tx_dma_blocks = MAX_TX_DMA_BLOCKS;
-
-	(stream->free_tx_dma_blocks)--;
-
-	/* put buffer in output queue */
-	ret = k_msgq_put(&stream->out_queue, &buffer, K_NO_WAIT);
-	if (ret != 0) {
-		LOG_ERR("failed to put buffer in output queue");
-		return ret;
+	if (data->unsupported_8_24) {
+		return -EIO;
 	}
 
-	if (IS_REORDER_NULL(data->reorder_mode)) {
-		if (i2s_tx_dma_config(dev, (uint8_t *)buffer,
-				      (uint32_t)stream->cfg.block_size) < 0) {
-			LOG_ERR("i2s tx dma config failed.");
-			/* Cannot TX. Recover free_tx_dma_blocks. Call prepare will clear up
-			 * allocated buffers.
-			 */
-			stream->free_tx_dma_blocks = MAX_TX_DMA_BLOCKS;
-			return -EIO;
+	/*
+	 * The SPORT stops when the first FIFO runs empty, with two FIFOs the other one still holds
+	 * frames of the last run, they would be sent before the new data. Clear the hardware FIFOs.
+	 */
+	if (i2s_ameba_two_fifos(data)) {
+		for (int i = 0; i <= data->fifo_num; i++) {
+			AUDIO_SP_TXSetFifo(cfg->index, i, 0);
+			AUDIO_SP_TXSetFifo(cfg->index, i, 1);
 		}
-		sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-		dma_start(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
 	}
+
+	if (!data->tx_dma_ready && i2s_ameba_tx_ring_dma_setup(dev, data->tx_rd) < 0) {
+		LOG_ERR("i2s tx dma config failed.");
+		return -EIO;
+	}
+	data->tx_dma_ready = false;
+	data->tx.dma_stopped = false;
+
+	/* Both FIFOs are started with nothing in between */
+	dma_start(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
 #if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	else if (IS_REORDER_CH(data->reorder_mode)) {
-		if (i2s_tx_dma_pair_config(dev, (uint8_t *)buffer,
-					   (uint32_t)stream->cfg.block_size) < 0) {
-			LOG_ERR("i2s tx dma pair config failed.");
-			stream->free_tx_dma_blocks = MAX_TX_DMA_BLOCKS;
-			return -EIO;
-		}
-		sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-		dma_start(data->dma_tx.dma_dev, data->dma_tx.dma_channel);
+	if (i2s_ameba_two_fifos(data)) {
 		dma_start(data->dma_tx_ext.dma_dev, data->dma_tx_ext.dma_channel);
 	}
 #endif
-	else {
-		return -EIO;
-	}
 
 	/* Enable Tx */
 	AUDIO_SP_TXStart(cfg->index, ENABLE);
@@ -1142,73 +1106,44 @@ static int i2s_tx_stream_start(const struct device *dev)
 	return 0;
 }
 
-static int i2s_rx_stream_start(const struct device *dev)
+static int i2s_ameba_rx_stream_start(const struct device *dev)
 {
-	int ret = 0, i = 0;
-	void *buffer;
 	struct i2s_ameba_data *data = dev->data;
-	struct i2s_ameba_stream *stream = &data->rx;
 	const struct i2s_ameba_cfg *cfg = dev->config;
-	uint8_t num_of_bufs;
 	const struct i2s_config *stream_cfg_rx = i2s_ameba_config_get(dev, I2S_DIR_RX);
 	int sample_time = 0;
 
-	num_of_bufs = k_mem_slab_num_free_get(stream->cfg.mem_slab);
-
-	/*
-	 * Need at least NUM_DMA_BLOCKS_RX_PREP buffers on the RX memory slab
-	 * for reliable DMA reception.
-	 */
-	if (num_of_bufs < NUM_DMA_BLOCKS_RX_PREP || !IS_SP_SEL_RX_FIFO(data->fifo_num)) {
+	if (!IS_SP_SEL_RX_FIFO(data->fifo_num)) {
 		return -EINVAL;
 	}
 
-	/* allocate 1st receive buffer from SLAB */
-	ret = k_mem_slab_alloc(stream->cfg.mem_slab, &buffer, K_NO_WAIT);
-	if (ret != 0) {
-		LOG_ERR("buffer alloc from mem_slab failed (%d)", ret);
-		return ret;
-	}
-
-	/* put buffer in input queue */
-	ret = k_msgq_put(&stream->in_queue, &buffer, K_NO_WAIT);
-	if (ret != 0) {
-		LOG_ERR("failed to put buffer in input queue, ret %d", ret);
-		k_mem_slab_free(stream->cfg.mem_slab, buffer);
-		return ret;
-	}
-
-	for (i = 0; i <= data->fifo_num; i++) {
+	for (int i = 0; i <= data->fifo_num; i++) {
 		/* Clear hardware RX FIFO. */
 		AUDIO_SP_RXSetFifo(cfg->index, i, 0);
 		AUDIO_SP_RXSetFifo(cfg->index, i, 1);
 	}
 
-	if (IS_REORDER_NULL(data->reorder_mode)) {
-		if (i2s_rx_dma_config(dev, (uint8_t *)buffer,
-				      (uint32_t)stream->cfg.block_size) < 0) {
-			LOG_ERR("i2s rx dma config failed.");
-			/* Cannot rx. Call prepare will clear up allocated buffers.*/
-			return -EIO;
-		}
-		sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-		dma_start(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
+	if (data->unsupported_8_24) {
+		return -EIO;
 	}
+
+	/* The DMA writes every slot, none is read before it is written */
+	data->rx_rd = 0;
+	sys_cache_data_invd_range(data->rx_ring, CONFIG_I2S_AMEBA_RX_RING_SIZE);
+	if (i2s_ameba_rx_ring_dma_setup(dev, 0) < 0) {
+		LOG_ERR("i2s rx dma config failed.");
+		return -EIO;
+	}
+
+	data->rx.dma_stopped = false;
+
+	/* Both FIFOs are started with nothing in between */
+	dma_start(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
 #if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	else if (IS_REORDER_CH(data->reorder_mode)) {
-		if (i2s_rx_dma_pair_config(dev, (uint8_t *)buffer,
-					   (uint32_t)stream->cfg.block_size) < 0) {
-			LOG_ERR("i2s rx dma pair config failed.");
-			return -EIO;
-		}
-		sys_cache_data_flush_range(buffer, stream->cfg.block_size);
-		dma_start(data->dma_rx.dma_dev, data->dma_rx.dma_channel);
+	if (i2s_ameba_two_fifos(data)) {
 		dma_start(data->dma_rx_ext.dma_dev, data->dma_rx_ext.dma_channel);
 	}
 #endif
-	else {
-		return -EIO;
-	}
 
 	if (((stream_cfg_rx->options & I2S_OPT_LOOPBACK) == I2S_OPT_LOOPBACK) &&
 	    (data->tx.state == I2S_STATE_RUNNING)) {
@@ -1256,9 +1191,9 @@ static int i2s_ameba_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 		AUDIO_SP_DmaCmd(cfg->index, ENABLE);
 
 		if (dir == I2S_DIR_TX) {
-			ret = i2s_tx_stream_start(dev);
+			ret = i2s_ameba_tx_stream_start(dev);
 		} else {
-			ret = i2s_rx_stream_start(dev);
+			ret = i2s_ameba_rx_stream_start(dev);
 		}
 		if (ret < 0) {
 			LOG_DBG("START trigger failed %d", ret);
@@ -1289,9 +1224,9 @@ static int i2s_ameba_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 			/* Stop and drop immediately. */
 			stream->state = I2S_STATE_READY;
 			if (dir == I2S_DIR_TX) {
-				i2s_tx_stream_disable(dev, true);
+				i2s_ameba_tx_stream_stop(dev, true);
 			} else {
-				i2s_rx_stream_disable(dev, true, true);
+				i2s_ameba_rx_stream_stop(dev, true);
 			}
 		}
 
@@ -1306,9 +1241,9 @@ static int i2s_ameba_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 		}
 
 		if (dir == I2S_DIR_TX) {
-			i2s_purge_stream_buffers(stream, data->tx.cfg.mem_slab, true, true);
+			i2s_ameba_tx_ring_reset(data);
 		} else {
-			i2s_purge_stream_buffers(stream, data->rx.cfg.mem_slab, true, true);
+			i2s_ameba_rx_queue_purge(stream);
 		}
 		break;
 
@@ -1343,9 +1278,9 @@ static int i2s_ameba_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 		stream->state = I2S_STATE_READY;
 
 		if (dir == I2S_DIR_TX) {
-			i2s_tx_stream_disable(dev, true);
+			i2s_ameba_tx_stream_stop(dev, true);
 		} else {
-			i2s_rx_stream_disable(dev, true, true);
+			i2s_ameba_rx_stream_stop(dev, true);
 		}
 		break;
 	default:
@@ -1357,176 +1292,6 @@ static int i2s_ameba_trigger(const struct device *dev, enum i2s_dir dir, enum i2
 	irq_unlock(key);
 	return ret;
 }
-
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-static void i2s_ameba_reorder_rx_mem_block_by_ch(const struct device *dev, void *buffer)
-{
-	struct i2s_ameba_data *data = dev->data;
-	struct i2s_ameba_stream *stream = &data->rx;
-	const struct i2s_config *stream_cfg = i2s_ameba_config_get(dev, I2S_DIR_RX);
-	uint8_t *ptemp_block = NULL;
-	uint8_t *pdata = (uint8_t *)buffer, *ptemp = NULL;
-	int temp_total = 0;
-	int upper_bytes = 0, bottom_bytes = 0;
-	int upper_unit = 0, bottom_unit = 0;
-	int size = stream->cfg.block_size;
-
-	if (data->fifo_num == 2) {
-		upper_bytes = size * 2 / 3;
-		bottom_bytes = size / 3;
-		if (IS_REORDER_CH_8_24(data->reorder_mode)) {
-			upper_unit = 16;
-			bottom_unit = 8;
-		} else {
-			upper_unit = stream_cfg->word_size / 2;
-			bottom_unit = stream_cfg->word_size / 4;
-		}
-	} else if (data->fifo_num == 3) {
-		upper_bytes = size / 2;
-		bottom_bytes = size / 2;
-		if (IS_REORDER_CH_8_24(data->reorder_mode)) {
-			upper_unit = 16;
-			bottom_unit = 16;
-		} else {
-			upper_unit = stream_cfg->word_size / 2;
-			bottom_unit = stream_cfg->word_size / 2;
-		}
-	}
-
-	BUILD_ASSERT(CONFIG_HEAP_MEM_POOL_SIZE > 0,
-		     "CONFIG_HEAP_MEM_POOL_SIZE must be configured in .conf");
-	ptemp_block = k_malloc(upper_bytes);
-	if (ptemp_block == NULL) {
-		LOG_ERR("Failed to allocate memory");
-		return;
-	}
-	ptemp = ptemp_block;
-	memcpy(ptemp, pdata, upper_bytes);
-
-	ptemp = (uint8_t *)buffer + upper_bytes;
-	temp_total = bottom_unit;
-	while (temp_total < bottom_bytes) {
-		pdata += upper_unit;
-#if I2S_AMEBA_DEBUG
-		assert_param((pdata >= (uint8_t *)buffer) &&
-			     (pdata < ((uint8_t *)buffer + upper_bytes + bottom_bytes)));
-		assert_param((ptemp >= (uint8_t *)buffer) &&
-			     (ptemp < ((uint8_t *)buffer + upper_bytes + bottom_bytes)));
-#endif
-		memcpy(pdata, ptemp, bottom_unit);
-		pdata += bottom_unit;
-		ptemp += bottom_unit;
-		temp_total += bottom_unit;
-	}
-
-	temp_total = 0;
-	pdata = (uint8_t *)buffer;
-	ptemp = ptemp_block;
-	while (temp_total < upper_bytes) {
-#if I2S_AMEBA_DEBUG
-		assert_param((pdata >= (uint8_t *)buffer) &&
-			     (pdata < ((uint8_t *)buffer + upper_bytes + bottom_bytes)));
-		assert_param((ptemp >= ptemp_block) && (ptemp < ptemp_block + upper_bytes));
-#endif
-		memcpy(pdata, ptemp, upper_unit);
-		pdata += (upper_unit + bottom_unit);
-		ptemp += upper_unit;
-		temp_total += upper_unit;
-	}
-
-	k_free(ptemp_block);
-}
-
-static void i2s_ameba_reorder_tx_mem_block_by_ch(const struct device *dev, void *mem_block,
-						 size_t size)
-{
-	struct i2s_ameba_data *data = dev->data;
-	struct i2s_ameba_stream *stream = &data->tx;
-	const struct i2s_config *stream_cfg = i2s_ameba_config_get(dev, I2S_DIR_TX);
-	uint8_t *ptemp_block = NULL;
-	uint8_t *pdata = (uint8_t *)mem_block, *ptemp = NULL;
-	int temp_total = 0;
-	int upper_bytes = 0, bottom_bytes = 0;
-	int upper_unit = 0, bottom_unit = 0;
-
-	if (size != stream->cfg.block_size) {
-		LOG_ERR("Write Invalid size! size: %d, block: %d.", size, stream->cfg.block_size);
-	}
-
-	if (data->fifo_num == 2) {
-		upper_bytes = size * 2 / 3;
-		bottom_bytes = size / 3;
-		if (IS_REORDER_CH_8_24(data->reorder_mode)) {
-			upper_unit = 16;
-			bottom_unit = 8;
-		} else {
-			upper_unit = stream_cfg->word_size / 2;
-			bottom_unit = stream_cfg->word_size / 4;
-		}
-	} else if (data->fifo_num == 3) {
-		upper_bytes = size / 2;
-		bottom_bytes = size / 2;
-		if (IS_REORDER_CH_8_24(data->reorder_mode)) {
-			upper_unit = 16;
-			bottom_unit = 16;
-		} else {
-			upper_unit = stream_cfg->word_size / 2;
-			bottom_unit = stream_cfg->word_size / 2;
-		}
-	}
-
-	LOG_DBG("upper_bytes = %d, bottom_bytes = %d, upper_unit = %d, bottom_unit = %d",
-		upper_bytes, bottom_bytes, upper_unit, bottom_unit);
-
-	BUILD_ASSERT(CONFIG_HEAP_MEM_POOL_SIZE > 0,
-		     "CONFIG_HEAP_MEM_POOL_SIZE must be configured in .conf");
-	ptemp_block = k_malloc(upper_bytes);
-	if (ptemp_block == NULL) {
-		LOG_ERR("Failed to allocate memory");
-		return;
-	}
-	ptemp = ptemp_block;
-
-	/* bottom_bytes / bottom_unit times (e.g. block_size=4096, uint16_t, ch=8 -> 256 times). */
-	while (temp_total < upper_bytes) {
-#if I2S_AMEBA_DEBUG
-		assert_param((pdata >= (uint8_t *)mem_block) &&
-			     (pdata < ((uint8_t *)mem_block + upper_bytes + bottom_bytes)));
-		assert_param((ptemp >= ptemp_block) && (ptemp < ptemp_block + upper_bytes));
-#endif
-		memcpy(ptemp, pdata, upper_unit);
-		ptemp += upper_unit;
-		pdata += (upper_unit + bottom_unit);
-		temp_total += upper_unit;
-	}
-
-	pdata = (uint8_t *)mem_block + upper_bytes + bottom_bytes;
-	ptemp = (uint8_t *)mem_block + upper_bytes + bottom_bytes;
-	temp_total = bottom_unit;
-	pdata -= (bottom_unit + upper_unit);
-	ptemp -= bottom_unit;
-	/* upper_bytes / upper_unit times (e.g. block_size=4096, uint16_t, ch=8 -> 256 times). */
-	while (temp_total < bottom_bytes) {
-		pdata -= bottom_unit;
-		ptemp -= bottom_unit;
-#if I2S_AMEBA_DEBUG
-		assert_param((pdata >= (uint8_t *)mem_block) &&
-			     (pdata < ((uint8_t *)mem_block + upper_bytes + bottom_bytes)));
-		assert_param((ptemp >= (uint8_t *)mem_block) &&
-			     (ptemp < ((uint8_t *)mem_block + upper_bytes + bottom_bytes)));
-#endif
-		memcpy(ptemp, pdata, bottom_unit);
-		pdata -= upper_unit;
-		temp_total += bottom_unit;
-	}
-
-	pdata = (uint8_t *)mem_block;
-	ptemp = ptemp_block;
-	memcpy(pdata, ptemp, upper_bytes);
-
-	k_free(ptemp_block);
-}
-#endif
 
 static int i2s_ameba_read(const struct device *dev, void **mem_block, size_t *size)
 {
@@ -1552,12 +1317,6 @@ static int i2s_ameba_read(const struct device *dev, void **mem_block, size_t *si
 		}
 	}
 
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	if (IS_REORDER_CH(data->reorder_mode)) {
-		i2s_ameba_reorder_rx_mem_block_by_ch(dev, buffer);
-	}
-#endif
-
 	*mem_block = buffer;
 	*size = stream->cfg.block_size;
 	return 0;
@@ -1567,30 +1326,55 @@ static int i2s_ameba_write(const struct device *dev, void *mem_block, size_t siz
 {
 	struct i2s_ameba_data *data = dev->data;
 	struct i2s_ameba_stream *stream = &data->tx;
-	int ret = 0;
+	uint8_t *slot;
+	int ret;
 
 	if (stream->state != I2S_STATE_READY && stream->state != I2S_STATE_RUNNING) {
 		LOG_ERR("invalid state (%d)", stream->state);
 		return -EIO;
 	}
 
-	if (size % 32) {
-		LOG_ERR("size error for dma cache aligned.");
+	if (size > stream->cfg.block_size) {
+		LOG_ERR("size %u is larger than the block size", size);
+		return -EINVAL;
 	}
 
-#if defined(CONFIG_I2S_CHANNEL_EXT) && CONFIG_I2S_CHANNEL_EXT
-	if (IS_REORDER_CH(data->reorder_mode)) {
-		i2s_ameba_reorder_tx_mem_block_by_ch(dev, mem_block, size);
-	}
-#endif
-
-	ret = k_msgq_put(&stream->in_queue, &mem_block, SYS_TIMEOUT_MS(stream->cfg.timeout));
+	ret = k_sem_take(&data->tx_free, SYS_TIMEOUT_MS(stream->cfg.timeout));
 	if (ret) {
-		LOG_DBG("k_msgq_put returned code %d", ret);
+		LOG_DBG("k_sem_take returned code %d", ret);
 		return ret;
 	}
 
-	return ret;
+	/* Writers take the free slots in turn */
+	k_mutex_lock(&data->tx_lock, K_FOREVER);
+	slot = i2s_ameba_tx_slot(data, data->tx_wr);
+	if (i2s_ameba_two_fifos(data)) {
+		i2s_ameba_block_to_slot(data, slot, mem_block, size);
+	} else {
+		memcpy(slot, mem_block, size);
+		memset(slot + size, 0, stream->cfg.block_size - size);
+	}
+	sys_cache_data_flush_range(slot, stream->cfg.block_size);
+	data->tx_wr++;
+
+	/*
+	 * Describe the ring to the DMA before START, building the list takes longer than the
+	 * time from an RX START to a TX START allows at high rates. The ring does not move until
+	 * START.
+	 */
+	if (!data->tx_dma_ready) {
+		unsigned int key = irq_lock();
+
+		if (stream->state == I2S_STATE_READY && !data->tx_dma_ready) {
+			data->tx_dma_ready = i2s_ameba_tx_ring_dma_setup(dev, data->tx_rd) == 0;
+		}
+		irq_unlock(key);
+	}
+	k_mutex_unlock(&data->tx_lock);
+
+	k_mem_slab_free(stream->cfg.mem_slab, mem_block);
+
+	return 0;
 }
 
 static DEVICE_API(i2s, i2s_ameba_driver_api) = {
@@ -1645,13 +1429,10 @@ static int i2s_ameba_initialize(const struct device *dev)
 #endif /* !CONFIG_SOC_SERIES_AMEBASMART */
 
 	/* Initialize the buffer queues */
-	k_msgq_init(&data->tx.in_queue, (char *)data->tx_in_msgs, sizeof(void *),
-		    CONFIG_I2S_TX_BLOCK_COUNT);
 	k_msgq_init(&data->rx.out_queue, (char *)data->rx_out_msgs, sizeof(void *),
 		    CONFIG_I2S_RX_BLOCK_COUNT);
-	/* Always only 1 on rx.in_queue for dma. Always only 1 on tx.out_queue for dma. */
-	k_msgq_init(&data->rx.in_queue, (char *)data->rx_in_msgs, sizeof(void *), 1);
-	k_msgq_init(&data->tx.out_queue, (char *)data->tx_out_msgs, sizeof(void *), 1);
+	k_sem_init(&data->tx_free, CONFIG_I2S_TX_BLOCK_COUNT, CONFIG_I2S_TX_BLOCK_COUNT);
+	k_mutex_init(&data->tx_lock);
 
 	AUDIO_SP_Reset(cfg->index);
 	return 0;
@@ -1696,7 +1477,12 @@ static int i2s_ameba_initialize(const struct device *dev)
                                                                                                    \
 	};                                                                                         \
                                                                                                    \
-	static struct i2s_ameba_data i2s_ameba_data_##n = {I2S_DATA_INIT(n)};                      \
+	I2S_AMEBA_TX_RING(n)                                                                       \
+	I2S_AMEBA_RX_RING(n)                                                                       \
+	static struct i2s_ameba_data i2s_ameba_data_##n = {                                        \
+		I2S_DATA_INIT(n).tx_ring = i2s_ameba_tx_ring_##n,                                  \
+		.rx_ring = i2s_ameba_rx_ring_##n,                                                  \
+	};                                                                                         \
 	DEVICE_DT_INST_DEFINE(n, &i2s_ameba_initialize, NULL, &i2s_ameba_data_##n,                 \
 			      &i2s_ameba_config_##n, POST_KERNEL, CONFIG_I2S_INIT_PRIORITY,        \
 			      &i2s_ameba_driver_api);

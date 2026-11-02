@@ -60,6 +60,11 @@ config MP_MAX_NUM_CPUS
 config SHELL_BACKEND_SERIAL_FORCE_TX_BLOCKING_MODE
 	default y if SMP
 
+# CA32 has no MPU or stack limit registers, so HW_STACK_PROTECTION is not
+# available and a thread stack overflow silently corrupts the memory below.
+config STACK_SENTINEL
+	default y
+
 endif # SOC_RTL8730E_CA32
 
 if SOC_RTL8730E_KM4

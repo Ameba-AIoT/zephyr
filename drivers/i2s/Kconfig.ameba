@@ -17,10 +17,28 @@ if I2S_AMEBA
 config I2S_RX_BLOCK_COUNT
 	int "RX queue length"
 	default 4
+	help
+	  Number of blocks of the RX ring and of the queue of received blocks.
 
 config I2S_TX_BLOCK_COUNT
 	int "TX queue length"
 	default 4
+	help
+	  Number of blocks of the TX ring.
+
+config I2S_AMEBA_TX_RING_SIZE
+	int "TX ring size in bytes"
+	default 4096
+	help
+	  Each instance has a TX ring of this size. The blocks written with i2s_write() are
+	  copied into it, I2S_TX_BLOCK_COUNT blocks of block_size must fit.
+
+config I2S_AMEBA_RX_RING_SIZE
+	int "RX ring size in bytes"
+	default 4096
+	help
+	  Each instance has an RX ring of this size. The DMA writes into it, the received blocks
+	  are copied out of it, I2S_RX_BLOCK_COUNT blocks of block_size must fit.
 
 config I2S_CHANNEL_EXT
 	bool "AMEBA I2S controller support for more channels"
