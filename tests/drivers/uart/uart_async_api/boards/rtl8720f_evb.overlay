@@ -1,0 +1,25 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* DUT is uart0, wire PA21 (TX) to PA22 (RX).
+ * uart0 already has dmas/dma-names declared in rtl8720f.dtsi, so the overlay
+ * only needs to set pinctrl and enable the node.
+ *
+ * Known limitation: the GDMA cannot read flash on rtl8720f (see the dma node
+ * in rtl8720f.dtsi). uart_async_single_read and uart_async_multi_rx send from
+ * a static const tx_buf in flash, the peer receives 0xdeadbeef and both fail
+ * at test_uart_async.c:197. The other suites send from RAM and pass.
+ */
+
+dut: &uart0 {
+	pinctrl-0 = <&uart0_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&dma {
+	status = "okay";
+};

@@ -1,0 +1,32 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm.h>
+
+/ {
+	aliases {
+		watchdog0 = &wdg;
+	};
+
+	/*
+	 * RTL8720F has no retention RAM block; the GBSS area in SRAM
+	 * (GLOBAL_BSS_RAM 0x20001380, 128 bytes) plays that role. The bootloader
+	 * clears it only on POR/BOR/IWDG/DSLP reset, so it survives the WDG2
+	 * global reset. Use GBSS_USER_RSVD at offset 0x40 (32 of its 64 bytes,
+	 * the ARMv8-M MPU granule), mapped non-cacheable so the values written
+	 * right before the reset are not lost in the D-cache.
+	 */
+	rram_wdt: memory@200013c0 {
+		compatible = "zephyr,memory-region";
+		reg = <0x200013c0 0x20>;
+		zephyr,memory-region = "rram_wdt";
+		zephyr,memory-attr = <DT_MEM_ARM(ATTR_MPU_RAM_NOCACHE)>;
+	};
+};
+
+&wdg {
+	status = "okay";
+};

@@ -259,6 +259,8 @@ SECTION_FUNC(TEXT, _isr_wrapper)
 	 * Stay in SYS mode so that a nested IRQ does not clobber lr_irq.
 	 * r1 is pushed as padding so that the IRQ stack stays aligned at a
 	 * double-word boundary while the ISR runs.
+	 * If nested: sp is only word aligned there, so align it first. r1 holds
+	 * the adjustment for the exit path.
 	 */
 	cmp r0, #1
 	bhi 1f
@@ -267,8 +269,12 @@ SECTION_FUNC(TEXT, _isr_wrapper)
 	mov r1, sp
 	cps #MODE_SYS
 	mov sp, r1
-	push {r0, r1}
+	b 2f
 1:
+	and r1, sp, #4
+	sub sp, sp, r1
+2:
+	push {r0, r1}
 #ifdef CONFIG_TRACING_ISR
 	bl sys_trace_isr_enter
 #endif /* CONFIG_TRACING_ISR */
@@ -350,13 +356,16 @@ z_arm_cortex_ar_irq_done:
 	ldr r0, [r2, #___cpu_t_nested_OFFSET]
 	sub r0, r0, #1
 	str r0, [r2, #___cpu_t_nested_OFFSET]
-	/* Do not context switch if exiting a nested interrupt */
+	/* Do not context switch if exiting a nested interrupt.
+	 * Also reached from `z_arm_svc` for irq_offload, in MODE_SYS.
+	 * The pop below does not change the flags of this cmp, which bls uses.
+	 */
 	cmp r0, #0
-	/* Also reached from `z_arm_svc` for irq_offload, in MODE_SYS */
-	bhi __EXIT_INT
-
-	/* retrieve pointer to the current thread */
 	pop {r0, r1}
+	bls 1f
+	add sp, sp, r1
+	b __EXIT_INT
+1:
 	mov sp, r0
 
 	ldr r1, [r2, #___cpu_t_current_OFFSET]

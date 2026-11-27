@@ -582,9 +582,12 @@
 		compatible = "arm,armv8-timer";
 		interrupt-parent = <&gic>;
 		interrupt-names = "irq_0", "irq_1", "irq_2", "irq_3";
+		/* Lowest usable priority for the tick (virtual timer), so device
+		 * interrupts can preempt it. 0xf0 would be masked by GICC_PMR.
+		 */
 		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>,
 			<GIC_PPI 14 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>,
-			<GIC_PPI 11 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>,
+			<GIC_PPI 11 IRQ_TYPE_LEVEL 0xe0>,
 			<GIC_PPI 10 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
 	};
 

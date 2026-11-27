@@ -1,0 +1,302 @@
+// Copyright (c) 2026 Realtek Semiconductor Corp.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Functions moved to SRAM by CONFIG_AMEBA_SECTION_RENAME.
+// Use .wlan.critical.text for the network data path; .sram.only.text is only
+// for code that must still run after PSRAM is powered off.
+//
+// TODO: placeholder list, replace with the list from the WLAN team.
+[
+
+  // drivers/wifi/ameba/ameba_wifi_drv.c
+    { func: "eth_rtk_rx",                   section: ".wlan.critical.text" },
+    { func: "eth_rtk_rx_alloc",             section: ".wlan.critical.text" },
+    { func: "eth_rtk_rx_submit",            section: ".wlan.critical.text" },
+
+  // subsys/net/ip/net_core.c, net_tc.c, net_if.c
+    { func: "net_recv_data",                section: ".wlan.critical.text" },
+    { func: "net_queue_rx",                 section: ".wlan.critical.text" },
+    { func: "net_process_rx_packet",        section: ".wlan.critical.text" },
+    { func: "net_tc_submit_to_rx_queue",    section: ".wlan.critical.text" },
+    { func: "net_rx_priority2tc",           section: ".wlan.critical.text" },
+    { func: "tc_rx_handler",                section: ".wlan.critical.text" },
+    { func: "net_if_recv_data",             section: ".wlan.critical.text" },
+  // subsys/net/l2/ethernet/ethernet.c
+    { func: "ethernet_recv",                section: ".wlan.critical.text" },
+    { func: "ethernet_ip_recv",             section: ".wlan.critical.text" },
+  // subsys/net/ip/ipv4.c, connection.c
+    { func: "net_ipv4_input",               section: ".wlan.critical.text" },
+    { func: "net_conn_input",               section: ".wlan.critical.text" },
+  // subsys/net/ip/tcp.c
+    { func: "net_tcp_input",                section: ".wlan.critical.text" },
+    { func: "tcp_recv",                     section: ".wlan.critical.text" },   // tcp_in 已内联进来
+    { func: "th_get",                       section: ".wlan.critical.text" },
+    { func: "tcp_data_len",                 section: ".wlan.critical.text" },
+    { func: "tcp_data_get",                 section: ".wlan.critical.text" },
+    { func: "tcp_compute_new_length",       section: ".wlan.critical.text" },
+    { func: "tcp_endpoint_cmp",             section: ".wlan.critical.text" },
+    { func: "tcp_pkt_pull",                 section: ".wlan.critical.text" },
+    { func: "tcp_update_recv_wnd",          section: ".wlan.critical.text" },
+    { func: "tcp_short_window",             section: ".wlan.critical.text" },
+    { func: "net_tcp_update_recv_wnd",      section: ".wlan.critical.text" },
+  // subsys/net/ip/net_context.c
+    { func: "net_context_packet_received",  section: ".wlan.critical.text" },
+    { func: "net_context_update_recv_wnd",  section: ".wlan.critical.text" },
+  // subsys/net/ip/net_pkt.c
+    { func: "net_pkt_rx_alloc_with_buffer", section: ".wlan.critical.text" },
+  // subsys/net/lib/sockets/sockets_inet.c, sockets.c
+    { func: "zsock_received_cb",            section: ".wlan.critical.text" },
+    { func: "zsock_wait_data",              section: ".wlan.critical.text" },
+    { func: "zsock_recv_stream",            section: ".wlan.critical.text" },
+    { func: "zsock_recv_stream_immediate",  section: ".wlan.critical.text" },
+    { func: "zsock_recvfrom_ctx",           section: ".wlan.critical.text" },
+    { func: "sock_recvfrom_vmeth",          section: ".wlan.critical.text" },
+    { func: "z_impl_zsock_recvfrom",        section: ".wlan.critical.text" },
+  // subsys/net/lib/zperf/zperf_tcp_receiver.c
+    { func: "tcp_svc_handler",              section: ".wlan.critical.text" },
+    { func: "tcp_recv_data",                section: ".wlan.critical.text" },
+
+  //TX
+
+  // drivers/wifi/ameba/ameba_wifi_drv.c
+    { func: "ameba_wifi_send",                  section: ".wlan.critical.text" },
+  // subsys/net/lib/sockets/sockets.c, sockets_inet.c
+    { func: "z_impl_zsock_sendto",              section: ".wlan.critical.text" },
+    { func: "zsock_sendto_ctx",                 section: ".wlan.critical.text" },
+    { func: "zsock_sendmsg_ctx",                section: ".wlan.critical.text" },
+    { func: "sock_sendto_vmeth",                section: ".wlan.critical.text" },
+    { func: "sock_sendmsg_vmeth",               section: ".wlan.critical.text" },
+    { func: "send_check_and_wait",              section: ".wlan.critical.text" },
+  // subsys/net/ip/net_context.c, net_if.c
+    { func: "context_sendto",                   section: ".wlan.critical.text" },
+    { func: "net_context_send",                 section: ".wlan.critical.text" },
+    { func: "net_context_sendto",               section: ".wlan.critical.text" },
+    { func: "net_context_sendmsg",              section: ".wlan.critical.text" },
+    { func: "net_context_send_cb",              section: ".wlan.critical.text" },
+  // subsys/net/ip/tcp.c：发送队列、重传、拥塞控制
+    { func: "net_tcp_queue",                    section: ".wlan.critical.text" },
+    { func: "net_tcp_send_data",                section: ".wlan.critical.text" },
+    { func: "tcp_pkt_append",                   section: ".wlan.critical.text" },
+    { func: "tcp_pkt_peek",                     section: ".wlan.critical.text" },
+    { func: "tcp_unsent_len",                   section: ".wlan.critical.text" },
+    { func: "tcp_send_data",                    section: ".wlan.critical.text" },
+    { func: "tcp_send_queued_data",             section: ".wlan.critical.text" },
+    { func: "tcp_resend_data",                  section: ".wlan.critical.text" },
+    { func: "tcp_setup_retransmission",         section: ".wlan.critical.text" },
+    { func: "tcp_window_full",                  section: ".wlan.critical.text" },
+    { func: "tcp_ca_pkts_acked",                section: ".wlan.critical.text" },
+    { func: "tcp_new_reno_pkts_acked",          section: ".wlan.critical.text" },
+    { func: "tcp_new_reno_dup_ack",             section: ".wlan.critical.text" },
+  // subsys/net/ip/tcp.c
+    { func: "tcp_out",                          section: ".wlan.critical.text" },
+    { func: "tcp_out_ext",                      section: ".wlan.critical.text" },
+    { func: "tcp_send",                         section: ".wlan.critical.text" },
+    { func: "tcp_send_process",                 section: ".wlan.critical.text" },
+    { func: "tcp_send_ack",                     section: ".wlan.critical.text" },
+  // subsys/net/ip/ipv4.c, net_core.c, net_if.c
+    { func: "net_ipv4_create",                  section: ".wlan.critical.text" },
+    { func: "net_ipv4_create_full",             section: ".wlan.critical.text" },
+    { func: "net_ipv4_finalize",                section: ".wlan.critical.text" },
+    { func: "net_try_send_data",                section: ".wlan.critical.text" },
+    { func: "net_if_try_send_data",             section: ".wlan.critical.text" },
+    { func: "net_if_try_queue_tx",              section: ".wlan.critical.text" },
+    { func: "net_if_tx",                        section: ".wlan.critical.text" },
+  // subsys/net/l2/ethernet/ethernet.c, arp.c
+    { func: "ethernet_send",                    section: ".wlan.critical.text" },
+    { func: "net_arp_prepare",                  section: ".wlan.critical.text" },
+  // subsys/net/ip/net_pkt.c
+    { func: "net_pkt_alloc_with_buffer",        section: ".wlan.critical.text" },
+    { func: "net_pkt_alloc_buffer_raw",         section: ".wlan.critical.text" },
+    { func: "net_pkt_append_buffer",            section: ".wlan.critical.text" },
+    { func: "net_pkt_available_payload_buffer", section: ".wlan.critical.text" },
+    { func: "net_pkt_copy",                     section: ".wlan.critical.text" },
+  // subsys/net/lib/zperf/zperf_tcp_uploader.c
+    { func: "zperf_tcp_upload",                 section: ".wlan.critical.text" },
+    { func: "tcp_upload",                       section: ".wlan.critical.text" },
+    { func: "tcp_upload_async_work",            section: ".wlan.critical.text" },
+
+  //OS
+
+  // os_wrapper: os_wrapper_mutex.c, os_wrapper_semaphore.c, os_wrapper_critical.c, os_wrapper_time.c
+    { func: "rtos_mutex_take",                      section: ".wlan.critical.text" },
+    { func: "rtos_mutex_give",                      section: ".wlan.critical.text" },
+    { func: "rtos_sema_take",                       section: ".wlan.critical.text" },
+    { func: "rtos_sema_give",                       section: ".wlan.critical.text" },
+    { func: "rtos_critical_enter",                  section: ".wlan.critical.text" },
+    { func: "rtos_critical_exit",                   section: ".wlan.critical.text" },
+    { func: "critical_enter",                       section: ".wlan.critical.text" },
+    { func: "critical_exit",                        section: ".wlan.critical.text" },
+    { func: "rtos_get_critical_state",              section: ".wlan.critical.text" },
+    { func: "rtos_critical_is_in_interrupt",        section: ".wlan.critical.text" },
+    { func: "rtos_time_delay_ms",                   section: ".wlan.critical.text" },
+    { func: "rtos_time_get_current_system_time_ms", section: ".wlan.critical.text" },
+  // kernel/sem.c, mutex.c
+    { func: "z_impl_k_sem_give",                    section: ".wlan.critical.text" },
+    { func: "z_impl_k_sem_take",                    section: ".wlan.critical.text" },
+    { func: "z_impl_k_sem_reset",                   section: ".wlan.critical.text" },
+    { func: "z_impl_k_mutex_lock",                  section: ".wlan.critical.text" },
+    { func: "z_impl_k_mutex_unlock",                section: ".wlan.critical.text" },
+    { func: "adjust_owner_prio",                    section: ".wlan.critical.text" },
+  // kernel/queue.c, mem_slab.c
+    { func: "z_impl_k_queue_get",                   section: ".wlan.critical.text" },
+    { func: "k_queue_append",                       section: ".wlan.critical.text" },
+    { func: "k_queue_prepend",                      section: ".wlan.critical.text" },
+    { func: "queue_insert",                         section: ".wlan.critical.text" },
+    { func: "z_queue_node_peek",                    section: ".wlan.critical.text" },
+    { func: "z_impl_k_queue_peek_head",             section: ".wlan.critical.text" },
+    { func: "z_impl_k_queue_peek_tail",             section: ".wlan.critical.text" },
+    { func: "z_impl_k_queue_cancel_wait",           section: ".wlan.critical.text" },
+    { func: "k_mem_slab_alloc",                     section: ".wlan.critical.text" },
+    { func: "k_mem_slab_free",                      section: ".wlan.critical.text" },
+  // kernel/sched.c
+    { func: "z_swap_irqlock",                       section: ".wlan.critical.text" },
+    { func: "z_reschedule",                         section: ".wlan.critical.text" },
+    { func: "z_reschedule_irqlock",                 section: ".wlan.critical.text" },
+    { func: "reschedule",                           section: ".wlan.critical.text" },
+    { func: "ready_thread",                         section: ".wlan.critical.text" },
+    { func: "unready_thread",                       section: ".wlan.critical.text" },
+    { func: "z_ready_thread",                       section: ".wlan.critical.text" },
+    { func: "move_current_to_end_of_prio_q",        section: ".wlan.critical.text" },
+    { func: "z_pend_curr",                          section: ".wlan.critical.text" },
+    { func: "add_to_waitq_locked",                  section: ".wlan.critical.text" },
+    { func: "add_thread_timeout",                   section: ".wlan.critical.text" },
+    { func: "z_unpend_thread",                      section: ".wlan.critical.text" },
+    { func: "z_unpend_thread_no_timeout",           section: ".wlan.critical.text" },
+    { func: "z_unpend1_no_timeout",                 section: ".wlan.critical.text" },
+    { func: "z_unpend_all",                         section: ".wlan.critical.text" },
+    { func: "z_unpend_all_locked",                  section: ".wlan.critical.text" },
+    { func: "z_sched_wake",                         section: ".wlan.critical.text" },
+    { func: "z_sched_wake_thread_locked",           section: ".wlan.critical.text" },
+    { func: "z_sched_wait",                         section: ".wlan.critical.text" },
+    { func: "z_sched_waitq_walk",                   section: ".wlan.critical.text" },
+    { func: "z_thread_timeout",                     section: ".wlan.critical.text" },
+    { func: "z_thread_prio_set",                    section: ".wlan.critical.text" },
+    { func: "k_sched_lock",                         section: ".wlan.critical.text" },
+    { func: "k_sched_unlock",                       section: ".wlan.critical.text" },
+    { func: "z_impl_k_yield",                       section: ".wlan.critical.text" },
+    { func: "z_impl_k_sleep",                       section: ".wlan.critical.text" },
+    { func: "z_impl_k_wakeup",                      section: ".wlan.critical.text" },
+    { func: "z_tick_sleep",                         section: ".wlan.critical.text" },
+    { func: "z_impl_k_sched_current_thread_query",  section: ".wlan.critical.text" },
+  // kernel/timeout.c, timeslicing.c
+    { func: "z_add_timeout",                        section: ".wlan.critical.text" },
+    { func: "z_abort_timeout",                      section: ".wlan.critical.text" },
+    { func: "next_timeout",                         section: ".wlan.critical.text" },
+    { func: "timeout_rem",                          section: ".wlan.critical.text" },
+    { func: "z_timeout_remaining",                  section: ".wlan.critical.text" },
+    { func: "first",                                section: ".wlan.critical.text" },   // static，timeout.c
+    { func: "elapsed",                              section: ".wlan.critical.text" },   // static，timeout.c
+    { func: "sys_clock_announce_locked",            section: ".wlan.critical.text" },
+    { func: "sys_clock_tick_get",                   section: ".wlan.critical.text" },
+    { func: "sys_clock_tick_get_32",                section: ".wlan.critical.text" },
+    { func: "z_impl_k_uptime_ticks",                section: ".wlan.critical.text" },
+    { func: "sys_timepoint_calc",                   section: ".wlan.critical.text" },
+    { func: "sys_timepoint_timeout",                section: ".wlan.critical.text" },
+    { func: "z_time_slice",                         section: ".wlan.critical.text" },
+    { func: "z_time_slice_size",                    section: ".wlan.critical.text" },
+    { func: "z_reset_time_slice",                   section: ".wlan.critical.text" },
+    { func: "slice_timeout",                        section: ".wlan.critical.text" },
+  // kernel/work.c
+    { func: "work_queue_main",                      section: ".wlan.critical.text" },
+    { func: "k_work_submit",                        section: ".wlan.critical.text" },
+    { func: "k_work_submit_to_queue",               section: ".wlan.critical.text" },
+    { func: "z_work_submit_to_queue",               section: ".wlan.critical.text" },
+    { func: "submit_to_queue_locked",               section: ".wlan.critical.text" },
+    { func: "k_work_schedule_for_queue",            section: ".wlan.critical.text" },
+    { func: "k_work_reschedule_for_queue",          section: ".wlan.critical.text" },
+    { func: "k_work_reschedule",                    section: ".wlan.critical.text" },
+    { func: "k_work_cancel_delayable",              section: ".wlan.critical.text" },
+    { func: "k_work_cancel_delayable_sync",         section: ".wlan.critical.text" },
+    { func: "cancel_sync_locked",                   section: ".wlan.critical.text" },
+    { func: "cancel_async_locked",                  section: ".wlan.critical.text" },
+    { func: "unschedule_locked",                    section: ".wlan.critical.text" },
+    { func: "notify_queue_locked",                  section: ".wlan.critical.text" },
+    { func: "flag_test_and_clear",                  section: ".wlan.critical.text" },
+    { func: "work_timeout",                         section: ".wlan.critical.text" },
+    { func: "k_work_busy_get",                      section: ".wlan.critical.text" },
+    { func: "k_work_delayable_busy_get",            section: ".wlan.critical.text" },
+  // kernel/poll.c, condvar.c
+    { func: "z_impl_k_poll",                        section: ".wlan.critical.text" },
+    { func: "z_impl_k_poll_signal_raise",           section: ".wlan.critical.text" },
+    { func: "register_events",                      section: ".wlan.critical.text" },
+    { func: "add_event",                            section: ".wlan.critical.text" },
+    { func: "signal_poll_event",                    section: ".wlan.critical.text" },
+    { func: "clear_event_registrations",            section: ".wlan.critical.text" },
+    { func: "z_handle_obj_poll_events",             section: ".wlan.critical.text" },
+    { func: "z_impl_k_condvar_wait",                section: ".wlan.critical.text" },
+    { func: "z_impl_k_condvar_signal",              section: ".wlan.critical.text" },
+    { func: "z_impl_k_condvar_broadcast",           section: ".wlan.critical.text" },
+  // arch/arm/core/cortex_m: swap_helper.S, isr_wrapper.c, exc_exit.c
+    { func: "z_arm_pendsv",                         section: ".wlan.critical.text" },   // 汇编，只能靠链接脚本放置
+    { func: "_isr_wrapper",                         section: ".wlan.critical.text" },
+    { func: "z_arm_int_exit",                       section: ".wlan.critical.text" },
+    { func: "z_arm_exc_exit",                       section: ".wlan.critical.text" },
+  // drivers/timer/cortex_m_systick.c
+    { func: "sys_clock_isr",                        section: ".wlan.critical.text" },
+    { func: "sys_clock_set_timeout",                section: ".wlan.critical.text" },
+    { func: "sys_clock_elapsed",                    section: ".wlan.critical.text" },
+    { func: "sys_clock_cycle_get_32",               section: ".wlan.critical.text" },
+    { func: "elapsed",                              section: ".wlan.critical.text" },   // static，cortex_m_systick.c，和 timeout.c 里的重名
+
+  //COMMON
+  // lib/net_buf/buf.c
+    { func: "net_buf_alloc_len",                 section: ".wlan.critical.text" },
+    { func: "net_buf_alloc_fixed",               section: ".wlan.critical.text" },
+    { func: "fixed_data_alloc",                  section: ".wlan.critical.text" },
+    { func: "fixed_data_unref",                  section: ".wlan.critical.text" },
+    { func: "net_buf_unref",                     section: ".wlan.critical.text" },
+    { func: "net_buf_frag_last",                 section: ".wlan.critical.text" },
+    { func: "net_buf_frag_insert",               section: ".wlan.critical.text" },
+    { func: "net_buf_frag_add",                  section: ".wlan.critical.text" },
+  // subsys/net/ip/net_pkt.c
+    { func: "pkt_alloc",                         section: ".wlan.critical.text" },
+    { func: "pkt_alloc_with_buffer",             section: ".wlan.critical.text" },
+    { func: "pkt_alloc_buffer",                  section: ".wlan.critical.text" },
+    { func: "pkt_estimate_headers_length",       section: ".wlan.critical.text" },
+    { func: "net_pkt_alloc_buffer",              section: ".wlan.critical.text" },
+    { func: "net_pkt_alloc_buffer_with_reserve", section: ".wlan.critical.text" },
+    { func: "net_pkt_available_buffer",          section: ".wlan.critical.text" },
+    { func: "net_pkt_get_frag",                  section: ".wlan.critical.text" },
+    { func: "net_pkt_ref",                       section: ".wlan.critical.text" },
+    { func: "net_pkt_unref",                     section: ".wlan.critical.text" },
+    { func: "net_pkt_frag_unref",                section: ".wlan.critical.text" },
+    { func: "net_pkt_cursor_init",               section: ".wlan.critical.text" },
+    { func: "pkt_cursor_jump",                   section: ".wlan.critical.text" },
+    { func: "pkt_cursor_advance",                section: ".wlan.critical.text" },
+    { func: "pkt_cursor_update",                 section: ".wlan.critical.text" },
+    { func: "net_pkt_cursor_operate",            section: ".wlan.critical.text" },
+    { func: "net_pkt_read",                      section: ".wlan.critical.text" },
+    { func: "net_pkt_write",                     section: ".wlan.critical.text" },
+    { func: "net_pkt_skip",                      section: ".wlan.critical.text" },
+    { func: "net_pkt_pull",                      section: ".wlan.critical.text" },
+    { func: "net_pkt_remaining_data",            section: ".wlan.critical.text" },
+    { func: "net_pkt_get_data",                  section: ".wlan.critical.text" },
+    { func: "net_pkt_set_data",                  section: ".wlan.critical.text" },
+
+  // subsys/net/ip/utils.c
+    { func: "calc_chksum",                       section: ".wlan.critical.text" },
+    { func: "net_calc_chksum",                   section: ".wlan.critical.text" },
+    { func: "net_calc_chksum_ipv4",              section: ".wlan.critical.text" },
+  // subsys/net/ip/tcp.c
+    { func: "tcp_conn_unref",                    section: ".wlan.critical.text" },
+  // lib/os/zvfs: zvfs_poll.c, zvfs_fdtable.c；subsys/net/lib/sockets/sockets_service.c
+    { func: "z_impl_zvfs_poll",                  section: ".wlan.critical.text" },
+    { func: "zvfs_poll_internal",                section: ".wlan.critical.text" },
+    { func: "zvfs_fdtable_call_ioctl",           section: ".wlan.critical.text" },
+    { func: "zvfs_get_fd_obj",                   section: ".wlan.critical.text" },
+    { func: "zvfs_get_fd_obj_and_vtable",        section: ".wlan.critical.text" },
+    { func: "zvfs_get_obj_lock_and_cond",        section: ".wlan.critical.text" },
+    { func: "socket_service_thread",             section: ".wlan.critical.text" },
+    { func: "net_socket_service_callback",       section: ".wlan.critical.text" },
+  // hal ameba: ameba_ipc_api.c, ameba_ipc_ram.c
+    { func: "ipc_send_message",                  section: ".wlan.critical.text" },
+    { func: "ipc_get_message",                   section: ".wlan.critical.text" },
+    { func: "IPC_TXHandler",                     section: ".wlan.critical.text" },
+    { func: "IPC_wait_idle",                     section: ".wlan.critical.text" },
+    { func: "IPC_INTHandler",                    section: ".wlan.critical.text" },
+    { func: "IPC_INTUserHandler",                section: ".wlan.critical.text" },
+    { func: "IPC_GetDev",                        section: ".wlan.critical.text" },
+    { func: "IPC_GetDevById",                    section: ".wlan.critical.text" },
+    { func: "IPC_IERGet",                        section: ".wlan.critical.text" },
+    { func: "IPC_INTClear",                      section: ".wlan.critical.text" },
+]

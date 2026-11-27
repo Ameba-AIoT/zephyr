@@ -9,9 +9,12 @@
 #include <ameba_soc.h>
 #include <zephyr/kernel.h>
 
-
 bool irq_register(IRQ_FUN IrqFun, IRQn_Type IrqNum, u32 Data, u32 Priority)
 {
+#ifdef CONFIG_CPU_CORTEX_M
+	/* INT_PRI_LOWEST is above what Zephyr accepts and would wrap to the highest priority. */
+	Priority = MIN(Priority, IRQ_PRIO_LOWEST);
+#endif
 	irq_connect_dynamic((unsigned int)(IrqNum), (unsigned int)(Priority),
 			    (void (*)(const void *))(IrqFun), (const void *)(Data), (uint32_t)0);
 	return TRUE;

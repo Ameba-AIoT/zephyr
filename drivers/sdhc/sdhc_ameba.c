@@ -193,12 +193,33 @@ static int sdhc_ameba_set_data_dir(const struct sdhc_command *cmd,
 	return 0;
 }
 
+/* Convert an SD_ERROR_* code from the HAL to the errno values defined by sdhc_request() */
+static int sdhc_ameba_errno(uint32_t sd_err)
+{
+	if (sd_err == SD_ERROR_NONE) {
+		return 0;
+	}
+
+	if ((sd_err & (SD_ERROR_CMD_RSP_TIMEOUT | SD_ERROR_DATA_TIMEOUT |
+		       SD_ERROR_TIMEOUT)) != 0U) {
+		return -ETIMEDOUT;
+	}
+
+	if ((sd_err & SD_ERROR_UNSUPPORTED_FEATURE) != 0U) {
+		return -ENOTSUP;
+	}
+
+	return -EIO;
+}
+
 static int sdhc_ameba_finish_data_transfer(const struct sdhc_ameba_config *config,
 					   struct sdhc_data *data)
 {
-	if (SD_WaitTransDone(config->hsd, data->timeout_ms * 1000) != HAL_OK) {
+	uint32_t status = SD_WaitTransDone(config->hsd, data->timeout_ms * 1000);
+
+	if (status != HAL_OK) {
 		LOG_ERR("WaitTransDone error!");
-		return -EBUSY;
+		return (status == HAL_TIMEOUT) ? -ETIMEDOUT : -EIO;
 	}
 
 	/* Invalidate cache for the received data buffer */
@@ -307,9 +328,10 @@ static int sdhc_ameba_request(const struct device *dev, struct sdhc_command *cmd
 
 		SDIO_ConfigData(config->hsd->Instance, &data_config);
 
-		res = SDIO_ConfigDMA(config->hsd->Instance, SDIO_SDMA_MODE, (uint32_t)data->data);
-		if (res != 0) {
+		if (SDIO_ConfigDMA(config->hsd->Instance, SDIO_SDMA_MODE,
+				   (uint32_t)data->data) != HAL_OK) {
 			LOG_ERR("CMD%d Failed!", cmd->opcode);
+			res = -EIO;
 			goto out;
 		}
 
@@ -317,7 +339,8 @@ static int sdhc_ameba_request(const struct device *dev, struct sdhc_command *cmd
 	}
 
 	SDIO_SendCommand(config->hsd->Instance, &sdmmc_cmdinit);
-	res = SDIO_WaitResp(config->hsd->Instance, sdmmc_cmdinit.RespType, cmd->timeout_ms * 1000);
+	res = sdhc_ameba_errno(SDIO_WaitResp(config->hsd->Instance, sdmmc_cmdinit.RespType,
+					     cmd->timeout_ms * 1000));
 	if (res == 0 && data) {
 
 		res = sdhc_ameba_finish_data_transfer(config, data);

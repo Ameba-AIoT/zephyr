@@ -1,0 +1,28 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+config SOC_AMEBA_HAS_SECTION_RENAME
+	bool
+	help
+	  Selected by a SoC series whose linker script collects the renamed
+	  sections into .ramfunc (common/ram_function_section.ld).
+
+config AMEBA_SECTION_RENAME
+	bool "Place selected functions in SRAM by renaming their sections"
+	depends on SOC_AMEBA_HAS_SECTION_RENAME
+	depends on XIP && ARCH_HAS_RAMFUNC_SUPPORT
+	# With LTO the objects hold no machine code yet, so nothing is renamed.
+	depends on !LTO
+	help
+	  Before linking, rename the section of each function listed in
+	  soc/realtek/ameba/common/section_placement.json5 so that it is placed
+	  in .ramfunc and run from SRAM. No source change and no extra MPU region.
+
+if AMEBA_SECTION_RENAME
+
+config AMEBA_SECTION_RENAME_STRICT
+	bool "Fail the build if a listed function is not found"
+	help
+	  By default a missing function, e.g. inlined or not built, only warns.
+
+endif # AMEBA_SECTION_RENAME

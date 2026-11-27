@@ -158,9 +158,8 @@ offload:
     add r3, r3, #1
     str r3, [r2, #___cpu_t_nested_OFFSET]
 
-    /* If not nested: switch to IRQ stack and save current sp on it.
-     * r1 is pushed as padding to match the pop {r0, r1} in
-     * z_arm_cortex_ar_irq_done and keep the IRQ stack 8-byte aligned.
+    /* Same stack handling as _isr_wrapper, for the pop {r0, r1} in
+     * z_arm_cortex_ar_irq_done.
      */
     cmp r3, #1
     bhi 1f
@@ -169,9 +168,13 @@ offload:
     mov r1, sp
     cps #MODE_SYS
     mov sp, r1
+    b 2f
+1:
+    and r1, sp, #4
+    sub sp, sp, r1
+2:
     push {r0, r1}
 
-1:
     blx z_irq_do_offload
     b z_arm_cortex_ar_irq_done
 #endif

@@ -11,6 +11,7 @@
 #include <zephyr/arch/cpu.h>
 #include <zephyr/irq.h>
 #include <zephyr/drivers/interrupt_controller/gic.h>
+#include <zephyr/drivers/timer/arm_arch_timer.h>
 #include <zephyr/linker/linker-defs.h>
 #include <cmsis_core.h>
 #include <zephyr/sys/barrier.h>
@@ -298,11 +299,14 @@ void soc_cpu_power_on(uint32_t cpu_mpid)
 	DelayUs(40);
 }
 
-/* Enable per-CPU SGIs on secondary cores. */
+/* Per-CPU interrupt setup on secondary cores.  PPI priorities are banked per CPU and
+ * IRQ_CONNECT() only programs the boot CPU, so the tick priority is set here too.
+ */
 void soc_per_core_init_hook(void)
 {
 #if CONFIG_MP_MAX_NUM_CPUS > 1
 	irq_enable(FLASH_PG_SGI);
+	arm_gic_irq_set_priority(ARM_ARCH_TIMER_IRQ, ARM_ARCH_TIMER_PRIO, ARM_ARCH_TIMER_FLAGS);
 #endif
 #ifdef CONFIG_PM
 	/*

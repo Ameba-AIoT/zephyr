@@ -19,6 +19,8 @@ extern "C" {
 #include <zephyr/dt-bindings/clock/amebag2_clock.h>
 #elif defined(CONFIG_SOC_SERIES_AMEBASMART)
 #include <zephyr/dt-bindings/clock/amebasmart_clock.h>
+#elif defined(CONFIG_SOC_SERIES_RTL8720F)
+#include <zephyr/dt-bindings/clock/rtl8720f_clock.h>
 #else
 #error : please choose the right chip type.
 #endif

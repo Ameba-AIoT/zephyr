@@ -108,6 +108,13 @@
 			reg = <0x2000b020 0x5cfe0>;
 		};
 
+		/* Boot ROM stack, free once Zephyr runs; holds the ISR stack. */
+		rom_stack: memory@30009000 {
+			compatible = "zephyr,memory-region";
+			reg = <0x30009000 0xffc>;
+			zephyr,memory-region = "ROM_STACK";
+		};
+
 		ram_image1_entry: memory@3000a020 {
 			compatible = "zephyr,memory-region";
 			reg = <0x3000a020 0x100>;

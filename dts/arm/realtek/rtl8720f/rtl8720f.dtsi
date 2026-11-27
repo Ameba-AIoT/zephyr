@@ -1,0 +1,354 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <mem.h>
+#include <freq.h>
+#include <arm/armv8.1-m.dtsi>
+
+#include <zephyr/dt-bindings/clock/rtl8720f_clock.h>
+#include <zephyr/dt-bindings/adc/adc.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/i2c/i2c.h>
+#include <zephyr/dt-bindings/power/rtl8720f_power.h>
+
+/ {
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-m55";
+			reg = <0>;
+			d-cache-line-size = <32>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+		};
+	};
+
+	clocks {
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* SocClk_Info[0] in usrcfg ameba_bootcfg.c: USB PLL 960 MHz / 4 */
+		clk_sys: clk_sys {
+			#clock-cells = <0>;
+			compatible = "fixed-clock";
+			clock-frequency = <DT_FREQ_M(240)>;
+		};
+
+		rcc: rcc@40801000 {
+			compatible = "realtek,ameba-rcc";
+			#clock-cells = <1>;
+			reg = <0x40801000 0x400>;
+		};
+	};
+
+	soc {
+		/* KM55TZ image2 RAM (TZ off): past the 0x20 image header up to the KM55NS image */
+		sram0: memory@20003020 {
+			compatible = "mmio-sram";
+			reg = <0x20003020 0x5dfe0>;
+		};
+
+		/* Boot ROM stack, free once Zephyr runs; holds the ISR stack. */
+		rom_stack: memory@30000260 {
+			compatible = "zephyr,memory-region";
+			reg = <0x30000260 0xda0>;
+			zephyr,memory-region = "ROM_STACK";
+		};
+
+		/* In-package PSRAM: BD1013 (8 MB) and BD1016 (4 MB) only */
+		psram: memory@60000000 {
+			compatible = "zephyr,memory-region";
+			device_type = "memory";
+			reg = <0x60000000 DT_SIZE_M(4)>;
+			zephyr,memory-region = "PSRAM";
+			status = "disabled";
+		};
+
+		/* GDMA cannot read flash (XIP): DMA buffers must be in RAM */
+		dma: dma@401c0000 {
+			compatible = "realtek,ameba-gdma";
+			reg = <0x401c0000 0x400>;
+			clocks = <&rcc AMEBA_DMAC_CLK>;
+			interrupts = <22 0>, <23 0>, <24 0>, <25 0>, <26 0>, <27 0>, <28 0>, <29 0>;
+			interrupt-names = "CH0", "CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7";
+			#dma-cells = <3>;
+			dma-channels = <8>;
+			dma-buf-addr-alignment = <32>;
+			dma-buf-size-alignment = <32>;
+			status = "disabled";
+		};
+
+		spi0: spi@401c1000 {
+			compatible = "realtek,ameba-spi";
+			reg = <0x401c1000 0x104>;
+			interrupts = <30 0>;
+			clocks = <&rcc AMEBA_SPI0_CLK>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			dmas = <&dma 2 7 0>, <&dma 3 6 0>;
+			dma-names = "rx", "tx";
+			status = "disabled";
+		};
+
+		spi1: spi@401c2000 {
+			compatible = "realtek,ameba-spi";
+			reg = <0x401c2000 0x104>;
+			interrupts = <31 0>;
+			clocks = <&rcc AMEBA_SPI1_CLK>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			dmas = <&dma 2 9 0>, <&dma 3 8 0>;
+			dma-names = "rx", "tx";
+			status = "disabled";
+		};
+
+		uart0: serial@401c3000 {
+			compatible = "realtek,ameba-uart";
+			reg = <0x401c3000 0x100>;
+			clocks = <&rcc AMEBA_UART0_CLK>;
+			interrupts = <14 0>;
+			current-speed = <115200>;
+			dmas = <&dma 2 1 0xa>,
+			       <&dma 3 0 0x214a1>;
+			dma-names = "rx", "tx";
+			wakeup-source-id = <WAKE_SRC_UART0>;
+			status = "disabled";
+		};
+
+		uart1: serial@401c4000 {
+			compatible = "realtek,ameba-uart";
+			reg = <0x401c4000 0x100>;
+			clocks = <&rcc AMEBA_UART1_CLK>;
+			interrupts = <15 0>;
+			current-speed = <115200>;
+			dmas = <&dma 2 3 0xa>,
+			       <&dma 3 2 0x214a1>;
+			dma-names = "rx", "tx";
+			wakeup-source-id = <WAKE_SRC_UART1>;
+			status = "disabled";
+		};
+
+		uart2: serial@401c5000 {
+			compatible = "realtek,ameba-uart";
+			reg = <0x401c5000 0x100>;
+			clocks = <&rcc AMEBA_UART2_CLK>;
+			interrupts = <16 0>;
+			current-speed = <115200>;
+			dmas = <&dma 2 5 0xa>,
+			       <&dma 3 4 0x214a1>;
+			dma-names = "rx", "tx";
+			wakeup-source-id = <WAKE_SRC_UART2>;
+			status = "disabled";
+		};
+
+		loguart: serial@401c6000 {
+			compatible = "realtek,ameba-loguart";
+			reg = <0x401c6000 0x100>;
+			clocks = <&rcc AMEBA_LOGUART_CLK>;
+			interrupts = <17 0>;
+			current-speed = <1500000>;
+			wakeup-source-id = <WAKE_SRC_UART_LOG>;
+			status = "disabled";
+		};
+
+		/* TIM6 is input-capture only, no PWM node */
+		/* The PWM Timer (TIM4) support Input Capture Mode or PWM Mode */
+		pwm0: pwm@401c7000 {
+			compatible = "realtek,ameba-pwm";
+			reg = <0x401c7000 0x9c>;
+			interrupts = <9 0>;
+			clocks = <&rcc AMEBA_PWM0_CLK>;
+			index = <0>;
+			#pwm-cells = <3>;
+			channel-count = <4>;
+			prescale = <39>;
+			status = "disabled";
+		};
+
+		/* The PWM Timer (TIM5) support Input Capture Mode or PWM Mode */
+		pwm1: pwm@401c7200 {
+			compatible = "realtek,ameba-pwm";
+			reg = <0x401c7200 0x9c>;
+			interrupts = <10 0>;
+			clocks = <&rcc AMEBA_PWM1_CLK>;
+			index = <1>;
+			#pwm-cells = <3>;
+			channel-count = <6>;
+			prescale = <39>;
+			status = "disabled";
+		};
+
+		i2c0: i2c@401c8000 {
+			compatible = "realtek,ameba-i2c";
+			reg = <0x401c8000 0x100>;
+			interrupts = <20 0>;
+			clocks = <&rcc AMEBA_I2C0_CLK>;
+			clock-frequency = <I2C_BITRATE_STANDARD>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			dmas = <&dma 2 13 0>, <&dma 3 12 0>;
+			dma-names = "rx", "tx";
+			status = "disabled";
+		};
+
+		i2c1: i2c@401c9000 {
+			compatible = "realtek,ameba-i2c";
+			reg = <0x401c9000 0x100>;
+			interrupts = <21 0>;
+			clocks = <&rcc AMEBA_I2C1_CLK>;
+			clock-frequency = <I2C_BITRATE_STANDARD>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			dmas = <&dma 2 15 0>, <&dma 3 14 0>;
+			dma-names = "rx", "tx";
+			status = "disabled";
+		};
+
+		spic: flash-controller@401cc000 {
+			compatible = "realtek,ameba-flash-controller";
+			reg = <0x401cc000 0x400>;
+
+			#address-cells = <1>;
+			#size-cells = <1>;
+			status = "disabled";
+
+			/* KM55TZ_IMG2_XIP, after the 0x20 image header */
+			flash0: flash@4000020 {
+				compatible = "soc-nv-flash";
+				erase-block-size = <DT_SIZE_K(4)>;
+				write-block-size = <4>;
+				/* Flash size is specified in board dts */
+			};
+		};
+
+		/* OTPC is a 4K window here (32K on amebag2) */
+		otp: otp@40800000 {
+			compatible = "realtek,ameba-otp";
+			reg = <0x40800000 0x1000>;
+			status = "disabled";
+
+			otp_physical: physical {
+				address-range = <0x0 0x800>;
+			};
+
+			otp_logical: logical {
+				address-range = <0x0 0x400>;
+			};
+		};
+
+		pinctrl: pinctrl@40801800 {
+			compatible = "realtek,ameba-pinctrl";
+			reg = <0x40801800 0x200>;
+		};
+
+		rtc: rtc@40801a00 {
+			compatible = "realtek,ameba-rtc";
+			reg = <0x40801a00 0x2c>;
+			clocks = <&rcc AMEBA_RTC_CLK>;
+			interrupts = <33 0>;
+			alarms-count = <1>;
+			wakeup-source-id = <WAKE_SRC_RTC>;
+			status = "disabled";
+		};
+
+		/* wdg2 - km55tz ns_wdg */
+		wdg: watchdog@40801d80 {
+			compatible = "realtek,ameba-watchdog";
+			reg = <0x40801d80 0x14>;
+			interrupts = <52 0>;
+			early-int-cnt = <500>;
+			wakeup-source-id = <WAKE_SRC_IWDG>;
+			status = "disabled";
+		};
+
+		/* Single GPIO port: PB0..PB4 are taken by the in-package flash */
+		gpioa: gpio@40802000 {
+			compatible = "realtek,ameba-gpio";
+			reg = <0x40802000 0x400>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupts = <18 0>;
+			port = <0>;     /* GPIOA -> port 0 */
+			wakeup-source-id = <WAKE_SRC_GPIOA>;
+			status = "disabled";
+		};
+
+		/* CH0..CH5 = PA13..PA18 */
+		adc: adc@40803000 {
+			compatible = "realtek,ameba-adc";
+			reg = <0x40803000 0x100>;
+			clocks = <&rcc AMEBA_ADC_CLK>;
+			clock-names = "adc";
+			interrupts = <34 0>;
+			channel-count = <6>;
+			#io-channel-cells = <1>;
+			wakeup-source-id = <WAKE_SRC_ADC>;
+			status = "disabled";
+		};
+
+		/*
+		 * TIMER0 is the ameba system timer (TIM0 in hal_platform.h): the HAL
+		 * runs it free at 32768 Hz and SYSTIMER_TickGet() /
+		 * SYSTIMER_GetPassTick() read it, which the PM code uses to give the
+		 * kernel back the time spent asleep. Driving it as a Zephyr counter
+		 * resets and stops it, so leave this node disabled and pick timer1..3
+		 * instead -- they are equally wake-capable (WAKE_SRC_TIMER1..3).
+		 */
+		timer0: counter@40808000 {
+			compatible = "realtek,ameba-counter";
+			reg = <0x40808000 0x30>;
+			clocks = <&rcc AMEBA_LTIM0_CLK>;
+			interrupts = <5 0>;
+			clock-frequency = <32768>;
+			wakeup-source-id = <WAKE_SRC_TIMER0>;
+			status = "disabled";
+		};
+
+		timer1: counter@40808200 {
+			compatible = "realtek,ameba-counter";
+			reg = <0x40808200 0x30>;
+			clocks = <&rcc AMEBA_LTIM1_CLK>;
+			interrupts = <6 0>;
+			clock-frequency = <32768>;
+			wakeup-source-id = <WAKE_SRC_TIMER1>;
+			status = "disabled";
+		};
+
+		timer2: counter@40808400 {
+			compatible = "realtek,ameba-counter";
+			reg = <0x40808400 0x30>;
+			clocks = <&rcc AMEBA_LTIM2_CLK>;
+			interrupts = <7 0>;
+			clock-frequency = <32768>;
+			wakeup-source-id = <WAKE_SRC_TIMER2>;
+			status = "disabled";
+		};
+
+		timer3: counter@40808600 {
+			compatible = "realtek,ameba-counter";
+			reg = <0x40808600 0x30>;
+			clocks = <&rcc AMEBA_LTIM3_CLK>;
+			interrupts = <8 0>;
+			clock-frequency = <32768>;
+			wakeup-source-id = <WAKE_SRC_TIMER3>;
+			status = "disabled";
+		};
+
+		trng: trng@40809000 {
+			compatible = "realtek,ameba-trng";
+			reg = <0x40809000 0x200>;
+			clocks = <&rcc AMEBA_TRNG_CLK>;
+			status = "disabled";
+		};
+	};
+};
+
+&nvic {
+	arm,num-irq-priority-bits = <3>;
+};

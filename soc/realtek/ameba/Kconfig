@@ -11,6 +11,7 @@ if SOC_FAMILY_REALTEK_AMEBA
 rsource "*/Kconfig"
 rsource "common/Kconfig.psram"
 rsource "common/Kconfig.mcuboot"
+rsource "common/Kconfig.section_rename"
 
 choice SOC_AMEBA_NP_CORE
 	prompt "Ameba NP prebuilt images"

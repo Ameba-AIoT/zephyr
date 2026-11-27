@@ -15,18 +15,17 @@ ASSERT(__image2_entry_func__ == ORIGIN(RAM), "put the entry function at the star
 
 SECTION_PROLOGUE(.psram_image2.text.data,,)
 {
-		__image2_backtrace_start__ = .;
-		*(*.sramdram.only.text*)
-		*(.wlan.critical.text*)
+	__image2_backtrace_start__ = .;
 
-		. = ALIGN (4);
-		__ipc_table_start__ = .;
-		KEEP(*(*.ipc.table.data*))
-		__ipc_table_end__ = .;
+	. = ALIGN(4);
+	__ipc_table_start__ = .;
+	KEEP(*(*.ipc.table.data*))
+	__ipc_table_end__ = .;
+
 	/*-----------------*/
 	__image2_backtrace_end__ = .;
 
-	. = ALIGN (32);
+	. = ALIGN(32);
 } GROUP_LINK_IN(ROMABLE_REGION)
 __image2_entry_func_load_start__ = LOADADDR(.ram_image2.entry);
 

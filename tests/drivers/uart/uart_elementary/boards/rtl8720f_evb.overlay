@@ -1,0 +1,33 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/pinctrl/rtl8720f-pinctrl.h>
+
+/*
+ * uart0 as DUT. The test enables RTS/CTS flow control, so wire both pairs
+ * for loopback:
+ *   PA21 (TX)  <-> PA22 (RX)
+ *   PA23 (RTS) <-> PA24 (CTS)
+ * PA23 <-> PA24 is also the gpio_basic_api loopback pair.
+ */
+
+&pinctrl {
+	uart0_loopback: uart0_loopback {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 21, AMEBA_UART0_TXD)>,
+				 <AMEBA_PINMUX('A', 22, AMEBA_UART0_RXD)>,
+				 <AMEBA_PINMUX('A', 23, AMEBA_UART0_RTS)>,
+				 <AMEBA_PINMUX('A', 24, AMEBA_UART0_CTS)>;
+			bias-pull-up;
+		};
+	};
+};
+
+dut: &uart0 {
+	pinctrl-0 = <&uart0_loopback>;
+	pinctrl-names = "default";
+	status = "okay";
+};

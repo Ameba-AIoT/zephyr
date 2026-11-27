@@ -16,10 +16,36 @@ config REALTEK_AMEBA_OS_WRAPPER_DEFERRED_POOL_SIZE
 	default 4
 	range 1 64
 	help
-	  Static slot pool used to defer clean-up (thread self-delete,
-	  timer delete, pended function call) to the system workqueue.
-	  Caps the number of such operations in flight.  Raise if
-	  os_if_deferred logs "pool exhausted".
+	  Static slot pool used to defer thread self-delete clean-up to the
+	  system workqueue.  Caps the number of such operations in flight.
+	  Raise if os_if_deferred logs "pool exhausted".
+
+config REALTEK_AMEBA_OS_WRAPPER_TIMER_STACK_SIZE
+	int "Stack size of the rtos_timer thread"
+	default 8192 if SOC_SERIES_AMEBASMART
+	default 2048
+	range 1024 65536
+	help
+	  rtos_timer callbacks and functions queued with
+	  rtos_timer_pend_function_call() run in this thread, so the stack must
+	  fit the deepest of them.
+
+config REALTEK_AMEBA_OS_WRAPPER_TIMER_QUEUE_LEN
+	int "Length of the rtos_timer command queue"
+	default 15 if SOC_SERIES_AMEBASMART
+	default 10
+	range 1 256
+	help
+	  Timer start, stop, change-period and delete requests and functions
+	  queued with rtos_timer_pend_function_call() wait here for the
+	  rtos_timer thread. A request made from an ISR, a critical section, with
+	  the scheduler locked or before the rtos_timer thread has started does
+	  not wait, and fails when the queue is full.
+
+	  A request that waits with RTOS_TIMER_MAX_DELAY must not hold a lock that
+	  a timer callback or a pended function needs: that function stays
+	  blocked on the lock, the queue is never emptied and the request never
+	  returns.
 
 endif # REALTEK_AMEBA_OS_WRAPPER
 

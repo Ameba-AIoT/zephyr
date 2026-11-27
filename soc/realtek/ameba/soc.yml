@@ -13,3 +13,6 @@ family:
       - name: amebasmart
         socs:
           - name: rtl8730e
+      - name: rtl8720f
+        socs:
+          - name: rtl8720f

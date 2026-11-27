@@ -40,6 +40,12 @@
 #define ROM_END_OFFSET 0
 #endif
 
+/*subsys/net drivers are using 'strcasecmp' and this API is not defined for Ameba Series.
+* So we are replacing it by using '_stricmp'. Because both are have same logic.
+* We will remove this change once zephyr upstream have definition for 'strcasecmp'
+*/
+PROVIDE(strcasecmp = _stricmp);
+
 #if defined(CONFIG_FLASH_USES_MAPPED_PARTITION)
 #if defined(CONFIG_XIP)
 #define ROM_ADDR (DT_REG_ADDR(DT_CHOSEN(zephyr_code_partition)))

@@ -1,0 +1,6 @@
+board:
+  name: rtl8720f_evb
+  full_name: RTL8720F Evaluation Board
+  vendor: realtek
+  socs:
+    - name: rtl8720f

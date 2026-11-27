@@ -1,0 +1,69 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+
+#include <realtek/rtl8720f/rtl8720f.dtsi>
+#include "rtl8720f_evb-pinctrl.dtsi"
+
+/ {
+	model = "Realtek RTL8720F EVB";
+	compatible = "realtek,rtl8720f_evb";
+
+	chosen {
+		zephyr,console = &loguart;
+		zephyr,shell-uart = &loguart;
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+		zephyr,entropy = &trng;
+		zephyr,flash-controller = &spic;
+	};
+};
+
+&loguart {
+	status = "okay";
+};
+
+&gpioa {
+	status = "okay";
+};
+
+&spic {
+	status = "okay";
+};
+
+&trng {
+	status = "okay";
+};
+
+&flash0 {
+	reg = <0x04000020 DT_SIZE_M(4)>;
+
+	/* offsets follow Flash_Layout[] in ameba_flashcfg.c */
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* Reserve 80kB for the bootloader */
+		boot_partition: partition@0 {
+			label = "bootloader";
+			reg = <0x00000000 0x00014000>;
+			read-only;
+		};
+
+		/* Reserve 1968kB for the application in slot 0 */
+		slot0_partition: partition@14000 {
+			label = "image-0";
+			reg = <0x00014000 0x001EC000>;
+		};
+
+		storage_partition: partition@250000 {
+			label = "storage";
+			reg = <0x00250000 0x00006000>;
+		};
+	};
+};

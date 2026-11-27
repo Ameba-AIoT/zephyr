@@ -1,0 +1,135 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/pinctrl/rtl8720f-pinctrl.h>
+
+&pinctrl {
+	compatible = "realtek,ameba-pinctrl";
+
+	/* PA15 is SWD_CLK, PA16 is SWD_DAT: do not assign them to any peripheral */
+	loguart_default: loguart_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 19, AMEBA_LOG_UART)>,        /* TXD */
+				 <AMEBA_PINMUX('A', 20, AMEBA_LOG_UART)>;        /* RXD */
+			bias-pull-up;
+		};
+	};
+
+	uart0_default: uart0_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 21, AMEBA_UART0_TXD)>,
+				 <AMEBA_PINMUX('A', 22, AMEBA_UART0_RXD)>;
+			bias-pull-up;
+		};
+	};
+
+	uart1_default: uart1_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 0, AMEBA_UART1_TXD)>,
+				 <AMEBA_PINMUX('A', 1, AMEBA_UART1_RXD)>;
+			bias-pull-up;
+		};
+	};
+
+	uart2_default: uart2_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 2, AMEBA_UART2_TXD)>,
+				 <AMEBA_PINMUX('A', 3, AMEBA_UART2_RXD)>;
+			bias-pull-up;
+		};
+	};
+
+	spi0_default: spi0_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 7, AMEBA_SPI0)>,         /* CLK */
+				 <AMEBA_PINMUX('A', 8, AMEBA_SPI0)>,         /* MOSI */
+				 <AMEBA_PINMUX('A', 9, AMEBA_SPI0)>;         /* MISO */
+			bias-pull-up;
+		};
+		group2 {
+			pinmux = <AMEBA_PINMUX('A', 10, AMEBA_SPI0)>;        /* CS */
+			bias-pull-up;
+		};
+	};
+
+	spi1_default: spi1_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 25, AMEBA_SPI1_CLK)>,
+				 <AMEBA_PINMUX('A', 26, AMEBA_SPI1_MOSI)>,
+				 <AMEBA_PINMUX('A', 27, AMEBA_SPI1_MISO)>;
+			bias-pull-up;
+		};
+		group2 {
+			pinmux = <AMEBA_PINMUX('A', 28, AMEBA_SPI1_CS)>;
+			bias-pull-up;
+		};
+	};
+
+	i2c0_default: i2c0_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 5, AMEBA_I2C0_SDA)>,
+				 <AMEBA_PINMUX('A', 6, AMEBA_I2C0_SCL)>;
+			bias-pull-up;
+		};
+	};
+
+	i2c1_default: i2c1_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 17, AMEBA_I2C1_SDA)>,
+				 <AMEBA_PINMUX('A', 18, AMEBA_I2C1_SCL)>;
+			bias-pull-up;
+		};
+	};
+
+	pwm0_default: pwm0_default {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 4, AMEBA_TIM4_PWM0)>; /* Channel 0 Output Pin */
+			bias-pull-up;
+		};
+	};
+
+	/omit-if-no-ref/ adc_in0_pa13: adc_in0_pa13 {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 13, AMEBA_ADC)>;
+			digital-input-disable;
+		};
+	};
+
+	/omit-if-no-ref/ adc_in1_pa14: adc_in1_pa14 {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 14, AMEBA_ADC)>;
+			digital-input-disable;
+		};
+	};
+
+	/omit-if-no-ref/ adc_in2_pa15: adc_in2_pa15 {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 15, AMEBA_ADC)>;
+			digital-input-disable;
+		};
+	};
+
+	/omit-if-no-ref/ adc_in3_pa16: adc_in3_pa16 {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 16, AMEBA_ADC)>;
+			digital-input-disable;
+		};
+	};
+
+	/omit-if-no-ref/ adc_in4_pa17: adc_in4_pa17 {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 17, AMEBA_ADC)>;
+			digital-input-disable;
+		};
+	};
+
+	/omit-if-no-ref/ adc_in5_pa18: adc_in5_pa18 {
+		group1 {
+			pinmux = <AMEBA_PINMUX('A', 18, AMEBA_ADC)>;
+			digital-input-disable;
+		};
+	};
+};

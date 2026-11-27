@@ -12,9 +12,9 @@
 #include "wifi_intf_drv_to_app_basic.h"
 #include "os_wrapper_memory.h"
 
-#define DT_DRV_COMPAT         realtek_ameba_wifi
-#define DHCPV4_MASK           (NET_EVENT_IPV4_DHCP_BOUND | NET_EVENT_IPV4_DHCP_STOP)
-#define MAX_IP_ADDR_LEN       16
+#define DT_DRV_COMPAT   realtek_ameba_wifi
+#define DHCPV4_MASK     (NET_EVENT_IPV4_DHCP_BOUND | NET_EVENT_IPV4_DHCP_STOP)
+#define MAX_IP_ADDR_LEN 16
 
 struct rtk_wifi_status {
 	char ssid[WIFI_SSID_MAX_LEN + 1];
@@ -34,6 +34,7 @@ struct ameba_wifi_runtime {
 	uint8_t if_idx;
 	uint8_t state;
 	uint8_t dhcp_init;
+	uint8_t connect_reported;
 };
 
 enum ameba_system_event_id {
@@ -93,6 +94,5 @@ int wifi_connect_zephyr(uint8_t *ssid, uint8_t ssid_len, uint8_t *psk, uint8_t p
 			uint8_t channel);
 int wifi_start_ap_zephyr(uint8_t *ssid, uint8_t ssid_len, uint8_t *psk, uint8_t psk_len,
 			 uint8_t channel, uint8_t wpa3_en);
-
 
 #endif /* ZEPHYR_DRIVERS_WIFI_AMEBA_AMEBA_WIFI_H_ */

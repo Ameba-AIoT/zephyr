@@ -58,7 +58,15 @@ static void ameba_wifi_internal_reg_rxcb(uint32_t idx, void *cb)
 static void wifi_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_event,
 			       struct net_if *iface)
 {
-	if (mgmt_event == NET_EVENT_IPV4_DHCP_BOUND) {
+	struct ameba_wifi_runtime *data = &ameba_data[STA_WLAN_INDEX];
+
+	if (iface != ameba_wifi_iface[STA_WLAN_INDEX]) {
+		return;
+	}
+
+	/* DHCP_BOUND is also raised after every lease renewal, report only once per association */
+	if (mgmt_event == NET_EVENT_IPV4_DHCP_BOUND && !data->connect_reported) {
+		data->connect_reported = 1;
 		wifi_mgmt_raise_connect_result_event(iface, 0);
 	}
 }
@@ -82,6 +90,7 @@ int ameba_event_send_internal(int32_t event_id, void *event_data, size_t event_d
 	return 0;
 }
 
+SRAMDRAM_ONLY_TEXT_SECTION
 static int ameba_wifi_send(const struct device *dev, struct net_pkt *pkt)
 {
 	const int pkt_len = net_pkt_get_len(pkt);
@@ -110,29 +119,58 @@ static int ameba_wifi_send(const struct device *dev, struct net_pkt *pkt)
 	return 0;
 }
 
-/* should called in driver after rx */
-int eth_rtk_rx(uint8_t idx, void *buffer, uint16_t len)
+/* Copy rx frame into a net_pkt, so the caller can release its rx buffer before
+ * the frame goes through the net stack.
+ */
+SRAMDRAM_ONLY_TEXT_SECTION
+void *eth_rtk_rx_alloc(uint8_t idx, void *buffer, uint16_t len)
 {
 	struct net_pkt *pkt;
 
 	if (ameba_wifi_iface[idx] == NULL) {
 		LOG_ERR("network interface unavailable");
-		return -EIO;
+		return NULL;
 	}
 
-	pkt = net_pkt_rx_alloc_with_buffer(ameba_wifi_iface[idx], len, AF_UNSPEC, 0, K_MSEC(100));
+	/* Caller holds the WiFi rx buffer, keep the wait short */
+	pkt = net_pkt_rx_alloc_with_buffer(ameba_wifi_iface[idx], len, AF_UNSPEC, 0, K_MSEC(10));
 	if (!pkt) {
 		LOG_ERR("Failed to get net buffer");
-		return -EIO;
+		goto err;
 	}
 
 	if (net_pkt_write(pkt, buffer, len) < 0) {
 		LOG_ERR("Failed to write pkt");
-		goto pkt_unref;
+		net_pkt_unref(pkt);
+		goto err;
 	}
+
+	return pkt;
+
+err:
+#if defined(CONFIG_NET_STATISTICS_WIFI)
+	ameba_data[idx].stats.errors.rx++;
+#endif
+
+	return NULL;
+}
+
+/* Push a net_pkt from eth_rtk_rx_alloc() to the net stack */
+SRAMDRAM_ONLY_TEXT_SECTION
+int eth_rtk_rx_submit(uint8_t idx, void *pkt_addr)
+{
+	struct net_pkt *pkt = (struct net_pkt *)pkt_addr;
+#if defined(CONFIG_NET_STATISTICS_WIFI)
+	size_t len = net_pkt_get_len(pkt);
+#endif
+
 	if (net_recv_data(ameba_wifi_iface[idx], pkt) < 0) {
 		LOG_ERR("Failed to push received data");
-		goto pkt_unref;
+		net_pkt_unref(pkt);
+#if defined(CONFIG_NET_STATISTICS_WIFI)
+		ameba_data[idx].stats.errors.rx++;
+#endif
+		return -EIO;
 	}
 
 #if defined(CONFIG_NET_STATISTICS_WIFI)
@@ -141,15 +179,19 @@ int eth_rtk_rx(uint8_t idx, void *buffer, uint16_t len)
 #endif
 
 	return 0;
+}
 
-pkt_unref:
-	net_pkt_unref(pkt);
+/* should called in driver after rx */
+SRAMDRAM_ONLY_TEXT_SECTION
+int eth_rtk_rx(uint8_t idx, void *buffer, uint16_t len)
+{
+	void *pkt = eth_rtk_rx_alloc(idx, buffer, len);
 
-#if defined(CONFIG_NET_STATISTICS_WIFI)
-	ameba_data[idx].stats.errors.rx++;
-#endif
+	if (pkt == NULL) {
+		return -EIO;
+	}
 
-	return -EIO;
+	return eth_rtk_rx_submit(idx, pkt);
 }
 
 uint8_t *ameba_wifi_get_ip(uint8_t idx)
@@ -282,6 +324,8 @@ void ameba_wifi_handle_connect_event(void)
 {
 	net_eth_carrier_on(ameba_wifi_iface[STA_WLAN_INDEX]);
 
+	ameba_data[STA_WLAN_INDEX].connect_reported = 0;
+
 	if (IS_ENABLED(CONFIG_RTK_WIFI_STA_AUTO_DHCPV4)) {
 		if (ameba_data[STA_WLAN_INDEX].dhcp_init == 0) {
 			net_dhcpv4_start(ameba_wifi_iface[STA_WLAN_INDEX]);
@@ -299,6 +343,8 @@ void ameba_wifi_handle_connect_event(void)
 
 static void ameba_wifi_handle_disconnect_event(void)
 {
+	ameba_data[STA_WLAN_INDEX].connect_reported = 0;
+
 	if (ameba_data[STA_WLAN_INDEX].state != RTK_STA_CONNECTED) {
 		wifi_mgmt_raise_disconnect_result_event(ameba_wifi_iface[STA_WLAN_INDEX], -1);
 		return;
@@ -360,7 +406,11 @@ static int ameba_wifi_disconnect(const struct device *dev)
 	ret = wifi_disconnect();
 	net_dhcpv4_stop(ameba_wifi_iface[STA_WLAN_INDEX]);
 
+	data->dhcp_init = 0;
+	data->connect_reported = 0;
 	data->state = RTK_STA_STOPPED;
+
+	wifi_mgmt_raise_disconnect_result_event(ameba_wifi_iface[STA_WLAN_INDEX], ret);
 	return ret;
 }
 
@@ -536,7 +586,7 @@ static int ameba_wifi_status(const struct device *dev, struct wifi_iface_status 
 	wifi_get_setting_zephyr(idx, status->ssid, (uint8_t *)&status->ssid_len, status->bssid,
 				&status->channel, &security_type);
 
-	if (status->channel > 11) {
+	if (status->channel > 14) {
 		status->band = WIFI_FREQ_BAND_5_GHZ;
 	} else {
 		status->band = WIFI_FREQ_BAND_2_4_GHZ;

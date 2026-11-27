@@ -814,11 +814,7 @@ DEVICE_API(can, can_ameba_driver_api) = {
 	.start = can_ameba_start,
 	.stop = can_ameba_stop,
 	.set_mode = can_ameba_set_mode,
-#ifdef CONFIG_SOC_SERIES_AMEBA
 	.set_timing = can_ameba_set_timing,
-#else
-	.set_timing = can_ameba_set_timing,
-#endif /* CONFIG_SOC_SERIES_AMEBA */
 	.send = can_ameba_send,
 	.add_rx_filter = can_ameba_add_rx_filter,
 	.remove_rx_filter = can_ameba_remove_rx_filter,

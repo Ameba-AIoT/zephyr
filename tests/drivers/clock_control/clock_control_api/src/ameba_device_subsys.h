@@ -13,7 +13,12 @@
 /* Use peripheral clocks that are OFF at boot and safe to toggle */
 static const struct device_subsys_data subsys_data[] = {
 	{.subsys = (clock_control_subsys_t)AMEBA_TRNG_CLK, .startup_us = 0},
+#ifdef AMEBA_LEDC_CLK
 	{.subsys = (clock_control_subsys_t)AMEBA_LEDC_CLK, .startup_us = 0},
+#else
+	/* rtl8720f has no LEDC */
+	{.subsys = (clock_control_subsys_t)AMEBA_IRDA_CLK, .startup_us = 0},
+#endif
 };
 
 static const struct device_data devices[] = {

@@ -1,0 +1,37 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * SPI1 on PA25 CLK / PA26 MOSI / PA27 MISO / PA28 CS. Loopback needs a
+ * jumper between PA26 (MOSI) and PA27 (MISO).
+ * PA25..PA31 are the PSRAM pads, so this group is not usable on packages
+ * with PSRAM.
+ *
+ * Known limitation: the GDMA cannot read flash on rtl8720f (see the dma node
+ * in rtl8720f.dtsi). In dma mode test_spi_word_size_7 is expected to fail:
+ * it passes the static const tx_data in flash straight to the driver as the
+ * DMA TX source, the TX channel gets ErrType and the transfer fails with
+ * "DMA callback error" (-EIO). The other cases send from RAM and pass.
+ */
+&spi1 {
+	slow@0 {
+		compatible = "test-spi-loopback-slow";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+	};
+	fast@0 {
+		compatible = "test-spi-loopback-fast";
+		reg = <0>;
+		spi-max-frequency = <16000000>;
+	};
+	pinctrl-0 = <&spi1_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&dma {
+	status = "okay";
+};

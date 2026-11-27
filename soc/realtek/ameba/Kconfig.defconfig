@@ -3,6 +3,10 @@
 
 if SOC_FAMILY_REALTEK_AMEBA
 
+# ameba runs privileged HAL code from .ramfunc; PXN would fault it with USERSPACE.
+config ARM_MPU_PXN
+	default n
+
 rsource "*/Kconfig.defconfig"
 
 endif # SOC_FAMILY_REALTEK_AMEBA

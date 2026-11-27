@@ -109,6 +109,13 @@
 			reg = <TFM_NS_RAM_BASE TFM_NS_RAM_SIZE>;
 		};
 
+		/* Boot ROM stack, free once Zephyr runs; holds the ISR stack. */
+		rom_stack: memory@30000600 {
+			compatible = "zephyr,memory-region";
+			reg = <0x30000600 0xa00>;
+			zephyr,memory-region = "ROM_STACK";
+		};
+
 		psram: memory@60000000 {
 			compatible = "zephyr,memory-region";
 			device_type = "memory";

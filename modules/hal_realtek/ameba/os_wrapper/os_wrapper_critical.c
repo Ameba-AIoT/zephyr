@@ -31,10 +31,14 @@ static uint32_t critical_nesting;
 
 int rtos_critical_is_in_interrupt(void)
 {
+	/* The CPU mode cannot tell: ISRs run in SYS mode, as threads do. */
 #if defined(CONFIG_CPU_AARCH32_CORTEX_A)
-	return (__get_mode() != CPSR_M_USR) && (__get_mode() != CPSR_M_SYS);
+	/* Pre-kernel code runs in SVC mode on CA32, which the old mode check reported as
+	 * "in interrupt". Keep that, so nothing blocks before the kernel is up.
+	 */
+	return k_is_in_isr() || k_is_pre_kernel();
 #else
-	return __get_IPSR() != 0;
+	return k_is_in_isr();
 #endif
 }
 

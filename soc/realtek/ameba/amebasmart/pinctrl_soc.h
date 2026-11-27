@@ -43,9 +43,13 @@ typedef struct pinctrl_soc_pin pinctrl_soc_pin_t;
 		.swd_off = DT_PROP(node_id, swd_off),                                              \
 	},
 
+#define Z_PINCTRL_STATE_GROUPS_INIT(node_id, prop, idx)                                            \
+	DT_FOREACH_CHILD_VARGS(DT_PHANDLE_BY_IDX(node_id, prop, idx), DT_FOREACH_PROP_ELEM,        \
+			       pinmux, Z_PINCTRL_STATE_PIN_INIT)
+
+/* Walk every phandle of pinctrl-N, not only the first */
 #define Z_PINCTRL_STATE_PINS_INIT(node_id, prop)                                                   \
-	{DT_FOREACH_CHILD_VARGS(DT_PHANDLE(node_id, prop), DT_FOREACH_PROP_ELEM, pinmux,           \
-				Z_PINCTRL_STATE_PIN_INIT)}
+	{DT_FOREACH_PROP_ELEM_SEP(node_id, prop, Z_PINCTRL_STATE_GROUPS_INIT, ())}
 
 #ifdef __cplusplus
 }

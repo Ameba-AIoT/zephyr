@@ -1,0 +1,26 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * PA23 avoids SWD (PA15/PA16), LOGUART (PA19/PA20), the in-package flash
+ * (PB0-PB4) and the external flash pins (PA7-PA12).
+ */
+/ {
+	aliases {
+		led0 = &led0;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		led0: led_0 {
+			gpios = <&gpioa 23 GPIO_ACTIVE_HIGH>;
+		};
+	};
+};
+
+&gpioa {
+	status = "okay";
+};
