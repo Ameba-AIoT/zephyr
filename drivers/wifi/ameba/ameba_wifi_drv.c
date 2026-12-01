@@ -28,10 +28,35 @@ static struct ameba_wifi_runtime ameba_data[2];
 
 extern void (*p_wifi_join_info_free)(uint8_t iface_type);
 
-K_MSGQ_DEFINE(ameba_wifi_msgq, sizeof(struct ameba_system_event), 10, 4);
+K_MSGQ_DEFINE(ameba_wifi_msgq, sizeof(struct ameba_system_event),
+	      CONFIG_AMEBA_WIFI_EVENT_QUEUE_SIZE, 4);
 K_THREAD_STACK_DEFINE(ameba_wifi_event_stack, CONFIG_AMEBA_WIFI_EVENT_STACK_SIZE);
 
 static struct k_thread ameba_wifi_event_thread;
+
+/* wifi_connect_zephyr() blocks until association completes, keep it off net_mgmt */
+K_THREAD_STACK_DEFINE(ameba_wifi_conn_stack, CONFIG_AMEBA_WIFI_CONNECT_STACK_SIZE);
+static struct k_work_q ameba_wifi_conn_wq;
+static struct k_work ameba_wifi_conn_work;
+
+struct ameba_wifi_conn_req {
+	uint8_t ssid[WIFI_SSID_MAX_LEN];
+	uint8_t ssid_len;
+	uint8_t psk[MAX(WIFI_PSK_MAX_LEN, WIFI_SAE_PSWD_MAX_LEN) + 1];
+	uint8_t psk_len;
+	uint8_t channel;
+	/* Generation this request belongs to, see ameba_conn_gen */
+	uint32_t gen;
+};
+
+static struct ameba_wifi_conn_req ameba_conn_req;
+
+/*
+ * Bumped by every connect and disconnect request. A connect attempt whose
+ * generation is no longer current was superseded (typically by a disconnect
+ * issued while it was queued or associating) and must not bring the link up.
+ */
+static atomic_t ameba_conn_gen;
 /* for add dhcp callback in mgmt_thread in net_mgmt */
 static struct net_mgmt_event_callback ameba_dhcp_cb;
 
@@ -64,8 +89,12 @@ static void wifi_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt
 		return;
 	}
 
-	/* DHCP_BOUND is also raised after every lease renewal, report only once per association */
-	if (mgmt_event == NET_EVENT_IPV4_DHCP_BOUND && !data->connect_reported) {
+	/*
+	 * DHCP_BOUND is also raised after every lease renewal, report only once per
+	 * association, and never for a lease left over from a previous association.
+	 */
+	if (mgmt_event == NET_EVENT_IPV4_DHCP_BOUND && !data->connect_reported &&
+	    data->state == RTK_STA_CONNECTED) {
 		data->connect_reported = 1;
 		wifi_mgmt_raise_connect_result_event(iface, 0);
 	}
@@ -75,7 +104,7 @@ static void wifi_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt
 int ameba_event_send_internal(int32_t event_id, void *event_data, size_t event_data_size,
 			      uint32_t ticks_to_wait)
 {
-	struct ameba_system_event evt;
+	struct ameba_system_event evt = {0};
 
 	evt.event_id = event_id;
 
@@ -85,10 +114,54 @@ int ameba_event_send_internal(int32_t event_id, void *event_data, size_t event_d
 		return -EIO;
 	}
 
-	memcpy(&evt.event_info, event_data, event_data_size);
-	k_msgq_put(&ameba_wifi_msgq, &evt, K_FOREVER);
+	if (event_data != NULL && event_data_size > 0) {
+		memcpy(&evt.event_info, event_data, event_data_size);
+	}
+
+	/* Callers run in SDK tasks, never block them on a full queue */
+	if (k_msgq_put(&ameba_wifi_msgq, &evt, K_TICKS(ticks_to_wait)) != 0) {
+		LOG_ERR("Wi-Fi event %d dropped, queue full", event_id);
+		return -ENOMEM;
+	}
+
 	return 0;
 }
+
+/* Runs in the SDK Wi-Fi event task, only translate and queue the event */
+static void ameba_wifi_join_status_hdl(uint8_t *evt_info)
+{
+	const struct ameba_rtw_join_status_info *info =
+		(const struct ameba_rtw_join_status_info *)evt_info;
+	struct ameba_wifi_event_sta_disconnected disc = {0};
+
+	switch (info->status) {
+	case RTW_JOINSTATUS_SUCCESS:
+		ameba_event_send_internal(RTK_WIFI_EVENT_STA_CONNECTED, NULL, 0, 0);
+		break;
+	case RTW_JOINSTATUS_FAIL:
+		disc.reason = info->priv.fail.fail_reason;
+		disc.join_fail = 1;
+		ameba_event_send_internal(RTK_WIFI_EVENT_STA_DISCONNECTED, &disc, sizeof(disc), 0);
+		break;
+	case RTW_JOINSTATUS_DISCONNECT:
+		/* A new connect request tears down the old link first, not a real loss */
+		if (info->priv.disconnect.disconn_reason ==
+		    RTW_DISCONN_RSN_APP_CONN_WITHOUT_DISCONN) {
+			break;
+		}
+		disc.reason = info->priv.disconnect.disconn_reason;
+		ameba_event_send_internal(RTK_WIFI_EVENT_STA_DISCONNECTED, &disc, sizeof(disc), 0);
+		break;
+	default:
+		break;
+	}
+}
+
+/* Overrides the weak table */
+struct rtw_event_hdl_func_t event_external_hdl[] = {
+	{RTW_EVENT_JOIN_STATUS, ameba_wifi_join_status_hdl},
+};
+uint16_t array_len_of_event_external_hdl = ARRAY_SIZE(event_external_hdl);
 
 SRAMDRAM_ONLY_TEXT_SECTION
 static int ameba_wifi_send(const struct device *dev, struct net_pkt *pkt)
@@ -322,40 +395,90 @@ report:
 
 void ameba_wifi_handle_connect_event(void)
 {
-	net_eth_carrier_on(ameba_wifi_iface[STA_WLAN_INDEX]);
-
-	ameba_data[STA_WLAN_INDEX].connect_reported = 0;
-
-	if (IS_ENABLED(CONFIG_RTK_WIFI_STA_AUTO_DHCPV4)) {
-		if (ameba_data[STA_WLAN_INDEX].dhcp_init == 0) {
-			net_dhcpv4_start(ameba_wifi_iface[STA_WLAN_INDEX]);
-			ameba_data[STA_WLAN_INDEX].dhcp_init = 1;
-		} else {
-			net_dhcpv4_restart(ameba_wifi_iface[STA_WLAN_INDEX]);
-		}
-
-	} else {
-		wifi_mgmt_raise_connect_result_event(ameba_wifi_iface[STA_WLAN_INDEX], 0);
-	}
-
-	ameba_data[STA_WLAN_INDEX].state = RTK_STA_CONNECTED;
+	ameba_event_send_internal(RTK_WIFI_EVENT_STA_CONNECTED, NULL, 0, 0);
 }
 
-static void ameba_wifi_handle_disconnect_event(void)
+/* Map an SDK join failure onto a wifi_conn_status for the connect result */
+static int ameba_wifi_join_fail_status(int32_t reason)
 {
-	ameba_data[STA_WLAN_INDEX].connect_reported = 0;
+	switch (-reason) {
+	case RTK_ERR_WIFI_CONN_INVALID_KEY:
+	case RTK_ERR_WIFI_CONN_AUTH_PASSWORD_WRONG:
+	case RTK_ERR_WIFI_CONN_4WAY_PASSWORD_WRONG:
+		return WIFI_STATUS_CONN_WRONG_PASSWORD;
+	default:
+		return WIFI_STATUS_CONN_FAIL;
+	}
+}
 
-	if (ameba_data[STA_WLAN_INDEX].state != RTK_STA_CONNECTED) {
-		wifi_mgmt_raise_disconnect_result_event(ameba_wifi_iface[STA_WLAN_INDEX], -1);
+static void ameba_wifi_sta_connected(void)
+{
+	struct ameba_wifi_runtime *data = &ameba_data[STA_WLAN_INDEX];
+	struct net_if *iface = ameba_wifi_iface[STA_WLAN_INDEX];
+
+	if (data->state == RTK_STA_CONNECTED) {
 		return;
 	}
 
-	if (IS_ENABLED(CONFIG_RTK_WIFI_STA_AUTO_DHCPV4)) {
-		net_dhcpv4_stop(ameba_wifi_iface[STA_WLAN_INDEX]);
-		ameba_data[STA_WLAN_INDEX].dhcp_init = 0;
+	/*
+	 * Every association is reported twice (JOIN_STATUS and the connect call
+	 * returning). After an app disconnect only a new connect request may bring
+	 * the link up again, never a late duplicate of the old association.
+	 */
+	if (data->state != RTK_STA_CONNECTING && data->disconn_by_app) {
+		return;
 	}
 
-	wifi_mgmt_raise_disconnect_result_event(ameba_wifi_iface[STA_WLAN_INDEX], 0);
+	data->state = RTK_STA_CONNECTED;
+	data->connect_reported = 0;
+	/* A disconnect that never produced a link-down event must not mask the next loss */
+	data->disconn_by_app = 0;
+
+	if (IS_ENABLED(CONFIG_RTK_WIFI_STA_AUTO_DHCPV4) && data->dhcp_init == 0) {
+		/* Later associations are picked up by DHCP on IF_UP */
+		net_dhcpv4_start(iface);
+		data->dhcp_init = 1;
+	}
+
+	/* Leaving dormant makes the iface oper-up, which conn_mgr tracks */
+	net_if_dormant_off(iface);
+
+	if (!IS_ENABLED(CONFIG_RTK_WIFI_STA_AUTO_DHCPV4)) {
+		wifi_mgmt_raise_connect_result_event(iface, 0);
+	}
+}
+
+static void ameba_wifi_sta_disconnected(const struct ameba_wifi_event_sta_disconnected *disc)
+{
+	struct ameba_wifi_runtime *data = &ameba_data[STA_WLAN_INDEX];
+	struct net_if *iface = ameba_wifi_iface[STA_WLAN_INDEX];
+	uint8_t prev_state = data->state;
+
+	data->connect_reported = 0;
+
+	if (data->disconn_by_app && !disc->join_fail) {
+		/* ameba_wifi_disconnect() already reported the result */
+		data->disconn_by_app = 0;
+		return;
+	}
+
+	if (prev_state == RTK_STA_CONNECTING && !disc->join_fail) {
+		/* Link-down of a previous association, the pending attempt reports itself */
+		return;
+	}
+
+	if (prev_state == RTK_STA_CONNECTED) {
+		/* Dormant drops the iface oper-down, DHCP releases its lease on IF_DOWN */
+		net_if_dormant_on(iface);
+		data->state = RTK_STA_STARTED;
+		LOG_INF("Wi-Fi link lost, reason %d", disc->reason);
+		wifi_mgmt_raise_disconnect_result_event(iface, 0);
+	} else if (prev_state == RTK_STA_CONNECTING) {
+		data->state = RTK_STA_STARTED;
+		LOG_INF("Wi-Fi association failed, reason %d", disc->reason);
+		wifi_mgmt_raise_connect_result_event(iface,
+						     ameba_wifi_join_fail_status(disc->reason));
+	}
 }
 
 static void ameba_wifi_event_task(void)
@@ -375,10 +498,10 @@ static void ameba_wifi_event_task(void)
 			net_eth_carrier_off(ameba_wifi_iface[STA_WLAN_INDEX]);
 			break;
 		case RTK_WIFI_EVENT_STA_CONNECTED:
-			ameba_wifi_handle_connect_event();
+			ameba_wifi_sta_connected();
 			break;
 		case RTK_WIFI_EVENT_STA_DISCONNECTED:
-			ameba_wifi_handle_disconnect_event();
+			ameba_wifi_sta_disconnected(&evt.event_info.sta_disconnected);
 			break;
 		case RTK_WIFI_EVENT_SCAN_DONE:
 			break;
@@ -402,71 +525,135 @@ static int ameba_wifi_disconnect(const struct device *dev)
 {
 	int ret;
 	struct ameba_wifi_runtime *data = dev->data;
+	struct net_if *iface = ameba_wifi_iface[STA_WLAN_INDEX];
 
+	/* Supersede any pending or in-flight connect attempt first */
+	atomic_inc(&ameba_conn_gen);
+	(void)k_work_cancel(&ameba_wifi_conn_work);
+
+	/* The SDK reports this as RTW_JOINSTATUS_DISCONNECT, the event task ignores it */
+	data->disconn_by_app = 1;
 	ret = wifi_disconnect();
-	net_dhcpv4_stop(ameba_wifi_iface[STA_WLAN_INDEX]);
 
-	data->dhcp_init = 0;
+	/*
+	 * Only go dormant: DHCP drops its lease on IF_DOWN and restarts on IF_UP by
+	 * itself. Do not call net_dhcpv4_stop() here
+	 */
+	net_if_dormant_on(iface);
+
 	data->connect_reported = 0;
-	data->state = RTK_STA_STOPPED;
+	data->state = RTK_STA_STARTED;
 
-	wifi_mgmt_raise_disconnect_result_event(ameba_wifi_iface[STA_WLAN_INDEX], ret);
+	wifi_mgmt_raise_disconnect_result_event(iface, ret);
+
 	return ret;
+}
+
+static void ameba_wifi_conn_work_handler(struct k_work *work)
+{
+	struct ameba_wifi_conn_req *req = &ameba_conn_req;
+	uint32_t gen = req->gen;
+	int ret;
+
+	ARG_UNUSED(work);
+
+	if (gen != (uint32_t)atomic_get(&ameba_conn_gen)) {
+		/* Disconnected before the attempt started */
+		return;
+	}
+
+	ret = wifi_connect_zephyr(req->ssid, req->ssid_len, req->psk_len ? req->psk : NULL,
+				  req->psk_len, req->channel);
+
+	if (gen != (uint32_t)atomic_get(&ameba_conn_gen)) {
+		/*
+		 * Disconnected while associating. wifi_disconnect() may have raced the
+		 * join and lost, so drop whatever link this attempt left behind.
+		 */
+		if (ret == 0) {
+			(void)wifi_disconnect();
+		}
+		return;
+	}
+
+	if (ret) {
+		struct ameba_wifi_event_sta_disconnected disc = {
+			.reason = ret,
+			.join_fail = 1,
+		};
+
+		LOG_ERR("Failed to connect to Wi-Fi access point (%d)", ret);
+		/* Funnel through the event task so the result is raised exactly once */
+		ameba_event_send_internal(RTK_WIFI_EVENT_STA_DISCONNECTED, &disc, sizeof(disc), 0);
+		return;
+	}
+
+	ameba_event_send_internal(RTK_WIFI_EVENT_STA_CONNECTED, NULL, 0, 0);
 }
 
 static int ameba_wifi_connect(const struct device *dev, struct wifi_connect_req_params *params)
 {
 	struct ameba_wifi_runtime *data = dev->data;
-	int ret;
-	uint8_t channel, psk_len;
-	uint8_t *psk;
-
-	net_eth_carrier_on(ameba_wifi_iface[STA_WLAN_INDEX]);
+	struct ameba_wifi_conn_req *req = &ameba_conn_req;
+	const uint8_t *psk;
+	uint8_t psk_len;
 
 	if (data->state == RTK_STA_CONNECTING) {
-		wifi_mgmt_raise_connect_result_event(ameba_wifi_iface[STA_WLAN_INDEX], -1);
 		return -EALREADY;
 	}
 
-	data->state = RTK_STA_CONNECTING;
-
-	memcpy(data->status.ssid, params->ssid, params->ssid_length);
-	data->status.ssid[params->ssid_length] = '\0';
-
-	if (params->channel != WIFI_CHANNEL_ANY) {
-		channel = params->channel;
-	} else {
-		channel = 0;
+	if (params->ssid_length == 0 || params->ssid_length > WIFI_SSID_MAX_LEN) {
+		return -EINVAL;
 	}
 
 	if (params->security == WIFI_SECURITY_TYPE_PSK) {
-		psk = (uint8_t *)params->psk;
+		psk = params->psk;
 		psk_len = params->psk_length;
 	} else if (params->security == WIFI_SECURITY_TYPE_SAE ||
 		   params->security == WIFI_SECURITY_TYPE_SAE_H2E ||
 		   params->security == WIFI_SECURITY_TYPE_SAE_AUTO ||
 		   params->security == WIFI_SECURITY_TYPE_FT_SAE) {
-		psk = (uint8_t *)params->sae_password;
+		psk = params->sae_password;
 		psk_len = params->sae_password_length;
+		if (psk_len == 0) {
+			/* Stored credentials (CONNECT_STORED) only fill in psk */
+			psk = params->psk;
+			psk_len = params->psk_length;
+		}
 	} else if (params->security == WIFI_SECURITY_TYPE_NONE) {
 		psk = NULL;
 		psk_len = 0;
 	} else {
 		LOG_ERR("Authentication method not supported %d", params->security);
-		data->state = RTK_STA_STARTED;
 		return -EIO;
 	}
 
-	ret = wifi_connect_zephyr((uint8_t *)params->ssid, params->ssid_length, psk, psk_len,
-				  channel);
-	if (ret) {
-		LOG_ERR("Failed to connect to Wi-Fi access point");
-		data->state = RTK_STA_STARTED;
-		return -EAGAIN;
+	if (psk_len > sizeof(req->psk) - 1) {
+		return -EINVAL;
 	}
 
-	ameba_wifi_handle_connect_event();
-	LOG_DBG("assoc success");
+	if (data->state == RTK_STA_CONNECTED) {
+		net_if_dormant_on(ameba_wifi_iface[STA_WLAN_INDEX]);
+	}
+
+	data->state = RTK_STA_CONNECTING;
+	data->connect_reported = 0;
+
+	memcpy(data->status.ssid, params->ssid, params->ssid_length);
+	data->status.ssid[params->ssid_length] = '\0';
+
+	/* params is only valid for the duration of this call */
+	memcpy(req->ssid, params->ssid, params->ssid_length);
+	req->ssid_len = params->ssid_length;
+	if (psk_len > 0) {
+		memcpy(req->psk, psk, psk_len);
+	}
+	req->psk[psk_len] = '\0';
+	req->psk_len = psk_len;
+	req->channel = (params->channel != WIFI_CHANNEL_ANY) ? params->channel : 0;
+	req->gen = (uint32_t)atomic_inc(&ameba_conn_gen) + 1;
+
+	k_work_submit_to_queue(&ameba_wifi_conn_wq, &ameba_wifi_conn_work);
 
 	return 0;
 }
@@ -650,6 +837,13 @@ static void ameba_wifi_init(struct net_if *iface)
 	ethernet_init(iface);
 	net_if_carrier_off(iface);
 
+	if (if_init_idx == STA_WLAN_INDEX) {
+		/* Radio is up but not associated: carrier on, dormant until joined */
+		net_if_dormant_on(iface);
+		net_eth_carrier_on(iface);
+		dev_data->state = RTK_STA_STARTED;
+	}
+
 #ifndef CONFIG_SINGLE_CORE_WIFI
 	ameba_wifi_internal_reg_rxcb(0, eth_rtk_rx);
 #endif
@@ -676,6 +870,12 @@ static int ameba_wifi_dev_init(const struct device *dev)
 				      K_INHERIT_PERMS, K_NO_WAIT);
 
 	k_thread_name_set(tid, dev->name);
+
+	k_work_queue_start(&ameba_wifi_conn_wq, ameba_wifi_conn_stack,
+			   K_THREAD_STACK_SIZEOF(ameba_wifi_conn_stack),
+			   CONFIG_AMEBA_WIFI_CONNECT_THREAD_PRIO, NULL);
+	k_thread_name_set(&ameba_wifi_conn_wq.thread, "ameba_wifi_conn");
+	k_work_init(&ameba_wifi_conn_work, ameba_wifi_conn_work_handler);
 
 	/* add event call back in net_mgmt */
 	if (IS_ENABLED(CONFIG_RTK_WIFI_STA_AUTO_DHCPV4)) {

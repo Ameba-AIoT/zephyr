@@ -9,6 +9,7 @@ config SOC_AMEBA_HAS_SECTION_RENAME
 
 config AMEBA_SECTION_RENAME
 	bool "Place selected functions in SRAM by renaming their sections"
+	default y if WIFI_AMEBA
 	depends on SOC_AMEBA_HAS_SECTION_RENAME
 	depends on XIP && ARCH_HAS_RAMFUNC_SUPPORT
 	# With LTO the objects hold no machine code yet, so nothing is renamed.

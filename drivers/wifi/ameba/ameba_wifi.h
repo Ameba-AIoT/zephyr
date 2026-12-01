@@ -35,6 +35,7 @@ struct ameba_wifi_runtime {
 	uint8_t state;
 	uint8_t dhcp_init;
 	uint8_t connect_reported;
+	uint8_t disconn_by_app;
 };
 
 enum ameba_system_event_id {
@@ -62,9 +63,55 @@ struct ameba_wifi_event_sta_connected {
 	uint8_t channel;  /*!< Channel of the connected AP */
 } __packed;
 
-union ameba_system_event_info {
-	struct ameba_wifi_event_sta_connected sta_connected; /*!< station connected to AP */
+struct ameba_wifi_event_sta_disconnected {
+	int32_t reason;
+	uint8_t join_fail;
 } __packed;
+
+union ameba_system_event_info {
+	struct ameba_wifi_event_sta_connected sta_connected;
+	struct ameba_wifi_event_sta_disconnected sta_disconnected;
+} __packed;
+
+/*
+ * Mirror of the SDK event ABI (component/wifi/api/wifi_api_event.h), which is
+ * not shipped with the HAL. Only the fields used by this driver are declared.
+ */
+#define RTW_EVENT_JOIN_STATUS                    2
+#define RTW_EVENT_MAX                            11
+#define RTW_JOINSTATUS_SUCCESS                   9
+#define RTW_JOINSTATUS_FAIL                      10
+#define RTW_JOINSTATUS_DISCONNECT                11
+#define RTW_DISCONN_RSN_APP_BASE                 60100
+#define RTW_DISCONN_RSN_APP_BASE_END             60199
+#define RTW_DISCONN_RSN_APP_CONN_WITHOUT_DISCONN 60102
+
+/* -RTK_ERR_WIFI_CONN_* codes from rtk_status.h that cannot recover by retrying */
+#define RTK_ERR_WIFI_BASE                     0x1000
+#define RTK_ERR_WIFI_CONN_INVALID_KEY         (RTK_ERR_WIFI_BASE + 11)
+#define RTK_ERR_WIFI_CONN_AUTH_PASSWORD_WRONG (RTK_ERR_WIFI_BASE + 14)
+#define RTK_ERR_WIFI_CONN_4WAY_PASSWORD_WRONG (RTK_ERR_WIFI_BASE + 17)
+
+struct rtw_event_hdl_func_t {
+	uint16_t evt_id;
+	void (*handler)(uint8_t *evt_info);
+};
+
+struct ameba_rtw_join_status_info {
+	union {
+		struct {
+			int32_t fail_reason;
+			uint16_t reason_or_status_code;
+		} fail;
+		struct {
+			uint16_t disconn_reason;
+		} disconnect;
+	} priv;
+	uint8_t status;
+	uint8_t channel;
+	uint8_t bssid[6];
+	int8_t rssi;
+};
 
 struct ameba_system_event {
 	enum ameba_system_event_id event_id;

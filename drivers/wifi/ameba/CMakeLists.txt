@@ -4,3 +4,7 @@
 zephyr_library_sources_ifdef(CONFIG_WIFI_AMEBA
   ameba_wifi_drv.c
   )
+
+zephyr_library_sources_ifdef(CONFIG_CONNECTIVITY_WIFI_MGMT_AMEBA
+  ameba_wifi_conn_mgr.c
+  )

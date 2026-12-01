@@ -18,6 +18,26 @@ config AMEBA_WIFI_EVENT_STACK_SIZE
 	  Stack size for the Ameba Wi-Fi event handling thread.
 	  Increase this if you see stack overflow, or decrease to save RAM.
 
+config AMEBA_WIFI_EVENT_QUEUE_SIZE
+	int "Ameba Wi-Fi event queue depth"
+	default 16
+	help
+	  Number of pending Wi-Fi events (connect, disconnect, ...) queued from
+	  the SDK to the driver event thread. Events are dropped when full.
+
+config AMEBA_WIFI_CONNECT_STACK_SIZE
+	int "Ameba Wi-Fi connect work queue stack size"
+	default 2048
+	help
+	  Stack size of the work queue that runs the blocking SDK connect call,
+	  which keeps Wi-Fi association off the net_mgmt and conn_mgr threads.
+
+config AMEBA_WIFI_CONNECT_THREAD_PRIO
+	int "Ameba Wi-Fi connect work queue priority"
+	default 14
+	help
+	  Thread priority of the Wi-Fi connect work queue.
+
 config HEAP_MEM_POOL_ADD_SIZE_AMEBA_WIFI
 	int
 	default 8192
@@ -83,5 +103,42 @@ config SINGLE_CORE_WIFI
 config WHC_HOST
 	bool
 	default y
+
+if NET_CONNECTION_MANAGER_CONNECTIVITY_WIFI_MGMT
+
+choice CONNECTIVITY_WIFI_MGMT_IMPL
+	default CONNECTIVITY_WIFI_MGMT_AMEBA
+
+config CONNECTIVITY_WIFI_MGMT_AMEBA
+	bool "Ameba Wi-Fi connectivity implementation"
+	select WIFI_CREDENTIALS
+	select WIFI_CREDENTIALS_CONNECT_STORED
+	help
+	  conn_mgr connectivity implementation for the Ameba Wi-Fi driver.
+	  conn_mgr_if_connect() associates using the networks stored with
+	  "wifi cred add", reports timeouts and fatal errors to conn_mgr, and
+	  relies on the SDK auto-reconnect for persistence.
+
+endchoice
+
+config AMEBA_WIFI_CM_AUTO_CONNECT
+	bool "Connect automatically when the interface comes up"
+	depends on CONNECTIVITY_WIFI_MGMT_AMEBA
+	help
+	  Let conn_mgr call connect as soon as the STA interface is admin-up.
+	  When disabled, the application calls conn_mgr_if_connect() itself.
+
+config AMEBA_WIFI_CM_CONNECT_TIMEOUT
+	int "Default conn_mgr connect timeout (seconds)"
+	depends on CONNECTIVITY_WIFI_MGMT_AMEBA
+	default WIFI_CREDENTIALS_CONNECT_STORED_CONNECTION_TIMEOUT
+	range 0 3600
+	help
+	  Initial conn_mgr timeout for the STA interface. A connect attempt that
+	  has not succeeded by then raises NET_EVENT_CONN_IF_TIMEOUT. 0 means wait
+	  forever, which relies entirely on the SDK auto-reconnect to recover.
+	  Can be changed at runtime with conn_mgr_if_set_timeout().
+
+endif # NET_CONNECTION_MANAGER_CONNECTIVITY_WIFI_MGMT
 
 endif
