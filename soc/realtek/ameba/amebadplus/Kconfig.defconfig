@@ -12,4 +12,10 @@ config SYS_CLOCK_HW_CYCLES_PER_SEC
 config CACHE_MANAGEMENT
 	default y
 
+# Only 2 dynamic MPU regions; the picolibc libc partition takes one of them in userspace tests.
+# The condition must not be USERSPACE: it forms a Kconfig dependency loop with FULL_LIBC_SUPPORTED.
+choice LIBC_IMPLEMENTATION
+	default MINIMAL_LIBC if TEST_USERSPACE
+endchoice
+
 endif # SOC_SERIES_AMEBADPLUS

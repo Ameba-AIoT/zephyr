@@ -35,3 +35,23 @@ config GPIO
 # nocache is only needed with D-cache; without it this saves one MPU region
 config NOCACHE_MEMORY
 	default y if DCACHE
+
+ZEPHYR_USER := zephyr,user
+
+config BUILD_WITH_TFM
+	default y if TRUSTED_EXECUTION_NONSECURE
+
+if BUILD_WITH_TFM
+
+config TFM_INITIAL_ATTESTATION_KEY
+	default y
+
+endif # BUILD_WITH_TFM
+
+if TFM_BL2
+
+config FLASH_BASE_ADDRESS
+	hex
+	default $(dt_node_int_prop_hex,/$(ZEPHYR_USER),primary-logic-addr)
+
+endif

@@ -293,7 +293,7 @@ if(CONFIG_BUILD_WITH_TFM)
     list(APPEND TFM_CMAKE_ARGS -DIFX_EPC=epc2)
   endif()
 
-  if(CONFIG_SOC_SERIES_AMEBAG2 OR CONFIG_SOC_SERIES_AMEBADPLUS)
+  if(CONFIG_SOC_SERIES_AMEBAG2 OR CONFIG_SOC_SERIES_AMEBADPLUS OR CONFIG_SOC_SERIES_RTL8720F)
     # Pass Realtek HAL path so TF-M platform files can locate ameba_soc.h
     # and other HAL headers. Without this the TF-M configure step fails.
     list(APPEND TFM_CMAKE_ARGS -DHAL_REALTEK_PATH=${ZEPHYR_HAL_REALTEK_MODULE_DIR})

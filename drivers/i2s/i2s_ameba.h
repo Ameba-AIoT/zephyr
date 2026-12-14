@@ -63,6 +63,10 @@ struct i2s_ameba_data {
 	volatile uint32_t tx_rd;
 	struct k_sem tx_free;
 	struct k_mutex tx_lock;
+	/* Orders tx_wr between i2s_write() and the DMA callback, which moves it on an underrun */
+	struct k_spinlock tx_ring_lock;
+	/* tx_rd was moved one slot past the DMA on an underrun, see i2s_ameba_dma_tx_cb() */
+	bool tx_rd_ahead;
 	/* The TX DMA is configured for the ring from tx_rd, START only starts it */
 	bool tx_dma_ready;
 	struct dma_block_config tx_blks[CONFIG_I2S_TX_BLOCK_COUNT];

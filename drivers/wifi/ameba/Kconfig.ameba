@@ -62,6 +62,18 @@ configdefault NET_RX_STACK_SIZE
 configdefault NET_MGMT_EVENT_STACK_SIZE
 	default 2048
 
+config HIGH_TP_TEST
+	bool "High throughput Wi-Fi skb configuration"
+	help
+	  Raise the Wi-Fi driver buffers for throughput testing (iperf, zperf)
+	  at the cost of RAM: skb_num_np, skb_num_ap and rx_ampdu_num in
+	  ameba_wificfg.c.
+
+	  This only takes effect on SoCs that build ameba_wificfg.c (amebasmart,
+	  amebag2). The network stack buffers (NET_BUF_*, NET_PKT_*,
+	  NET_TCP_MAX_*_WINDOW_SIZE) are not changed by this option; set them in
+	  the board or application .conf.
+
 config RTK_WIFI_STA_AUTO_DHCPV4
 	bool "Automatically starts DHCP4 negotiation"
 	depends on NET_DHCPV4
@@ -69,9 +81,6 @@ config RTK_WIFI_STA_AUTO_DHCPV4
 	default y
 	help
 	  WiFi driver will automatically initiate DHCPV4 negotiation when connected.
-
-config BT_COEXIST
-	bool "Wi-Fi/Bluetooth coexistence"
 
 config RTK_WIFI_AP_STA_MODE
 	bool "Concurrent AP and STA mode"
@@ -106,38 +115,10 @@ config WHC_HOST
 
 if NET_CONNECTION_MANAGER_CONNECTIVITY_WIFI_MGMT
 
+# The driver follows the contract of the generic backend, use it by default
 choice CONNECTIVITY_WIFI_MGMT_IMPL
-	default CONNECTIVITY_WIFI_MGMT_AMEBA
-
-config CONNECTIVITY_WIFI_MGMT_AMEBA
-	bool "Ameba Wi-Fi connectivity implementation"
-	select WIFI_CREDENTIALS
-	select WIFI_CREDENTIALS_CONNECT_STORED
-	help
-	  conn_mgr connectivity implementation for the Ameba Wi-Fi driver.
-	  conn_mgr_if_connect() associates using the networks stored with
-	  "wifi cred add", reports timeouts and fatal errors to conn_mgr, and
-	  relies on the SDK auto-reconnect for persistence.
-
+	default CONNECTIVITY_WIFI_MGMT_GENERIC
 endchoice
-
-config AMEBA_WIFI_CM_AUTO_CONNECT
-	bool "Connect automatically when the interface comes up"
-	depends on CONNECTIVITY_WIFI_MGMT_AMEBA
-	help
-	  Let conn_mgr call connect as soon as the STA interface is admin-up.
-	  When disabled, the application calls conn_mgr_if_connect() itself.
-
-config AMEBA_WIFI_CM_CONNECT_TIMEOUT
-	int "Default conn_mgr connect timeout (seconds)"
-	depends on CONNECTIVITY_WIFI_MGMT_AMEBA
-	default WIFI_CREDENTIALS_CONNECT_STORED_CONNECTION_TIMEOUT
-	range 0 3600
-	help
-	  Initial conn_mgr timeout for the STA interface. A connect attempt that
-	  has not succeeded by then raises NET_EVENT_CONN_IF_TIMEOUT. 0 means wait
-	  forever, which relies entirely on the SDK auto-reconnect to recover.
-	  Can be changed at runtime with conn_mgr_if_set_timeout().
 
 endif # NET_CONNECTION_MANAGER_CONNECTIVITY_WIFI_MGMT
 

@@ -19,7 +19,11 @@ if(CONFIG_MCUBOOT)
 
 else()
   # CA32 Cortex-A32: Zephyr application domain
-  set(SOC_LINKER_SCRIPT ${ZEPHYR_BASE}/include/zephyr/arch/arm/cortex_a_r/scripts/linker.ld CACHE INTERNAL "")
+  if(CONFIG_AMEBASMART_IMG2_FLASH)
+    set(SOC_LINKER_SCRIPT ${CMAKE_CURRENT_LIST_DIR}/linker_xip.ld CACHE INTERNAL "")
+  else()
+    set(SOC_LINKER_SCRIPT ${ZEPHYR_BASE}/include/zephyr/arch/arm/cortex_a_r/scripts/linker.ld CACHE INTERNAL "")
+  endif()
 
   # amebasmart HAL blobs require the v7-a+neon-fp16/fpu hard-float multilib.
   # TOOLCHAIN_C_FLAGS uses -mfpu=neon-fp-armv8 which has no matching multilib in
@@ -55,6 +59,7 @@ else()
 
   # CA32 app sources
   zephyr_sources(soc.c)
+  zephyr_sources(xip_flash_mmu.c)
   zephyr_library_sources_ifdef(CONFIG_ARM_AARCH32_MMU mmu_regions.c)
 
   # CA32 uses its own PM path (clock-gating via LP IPC + power-gating via PSCI),
@@ -74,15 +79,18 @@ endif()
 # Post-build image packaging
 # ---------------------------------------------------------------------------
 
+include(${CMAKE_CURRENT_LIST_DIR}/../common/ameba_layout.cmake)
+
 set(PYTHON_SCRIPT_ARGS
     --soc ${CONFIG_SOC_SERIES}
     --bin-file ${ZEPHYR_BINARY_DIR}/${KERNEL_BIN_NAME}
     --out-dir ${CMAKE_BINARY_DIR}
     --module-dir ${ZEPHYR_HAL_REALTEK_MODULE_DIR}
+    --layout-file ${AMEBA_LAYOUT_FILE}
 )
 
-if(CONFIG_BT_COEXIST)
-  list(APPEND PYTHON_SCRIPT_ARGS --bt-coexist)
+if(CONFIG_AMEBASMART_IMG2_FLASH)
+  list(APPEND PYTHON_SCRIPT_ARGS --img2-flash)
 endif()
 
 file(GLOB BIN_FILES "${ZEPHYR_HAL_REALTEK_MODULE_DIR}/zephyr/blobs/ameba/${CONFIG_SOC_SERIES}/bin/*.bin")
@@ -102,7 +110,7 @@ if(BIN_FILES)
     file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/${SOC_SERIES}_gcc_project)
     file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${SOC_SERIES}/manifest.json5
          DESTINATION ${CMAKE_BINARY_DIR}/${SOC_SERIES}_gcc_project/)
-    file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${SOC_SERIES}/ameba_layout.ld
+    file(COPY ${AMEBA_LAYOUT_FILE}
          DESTINATION ${CMAKE_BINARY_DIR}/${SOC_SERIES}_gcc_project/)
     execute_process(COMMAND_ERROR_IS_FATAL ANY
       COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py helper manifest-fmt

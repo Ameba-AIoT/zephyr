@@ -4,3 +4,5 @@ board:
   vendor: realtek
   socs:
     - name: rtl8720f
+      variants:
+        - name: ns

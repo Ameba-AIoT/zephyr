@@ -1,0 +1,11 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+# Configurations in this file only work for the rtl8720f_evb//ns variant
+# Configurations for all rtl8720f_evb variants are supposed to be set in Kconfig.defconfig
+
+# This Board implies building Non-Secure firmware
+CONFIG_TRUSTED_EXECUTION_NONSECURE=y
+
+# TF-M's own BL2 (MCUboot) boots TF-M and this image
+CONFIG_TFM_BL2=y

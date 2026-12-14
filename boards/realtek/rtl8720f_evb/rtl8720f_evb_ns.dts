@@ -1,0 +1,78 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "rtl8720f_evb_common.dts"
+
+/ {
+	chosen {
+		zephyr,sram = &sram0_ns;
+	};
+};
+
+/* TF-M BL2 flash layout, must match TF-M rtl8720f_evb/partition/flash_layout.h */
+&flash0 {
+	reg = <0x04000020 DT_SIZE_M(4)>;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* BL2 / MCUboot: 128 KB */
+		boot_partition: partition@0 {
+			label = "bootloader";
+			reg = <0x00000000 0x00020000>;
+			read-only;
+		};
+
+		/* TFM-S primary (slot0): 256 KB */
+		slot0_partition: partition@20000 {
+			label = "image-0";
+			reg = <0x00020000 0x00040000>;
+		};
+
+		/* NS primary (slot0_ns): 768 KB */
+		slot0_ns_partition: partition@60000 {
+			label = "image-0-nonsecure";
+			reg = <0x00060000 0x000C0000>;
+		};
+
+		/* TFM-S secondary (slot1): 256 KB */
+		slot1_partition: partition@120000 {
+			label = "image-1";
+			reg = <0x00120000 0x00040000>;
+		};
+
+		/* NS secondary (slot1_ns): 768 KB */
+		slot1_ns_partition: partition@160000 {
+			label = "image-1-nonsecure";
+			reg = <0x00160000 0x000C0000>;
+		};
+
+		/* Protected Storage: 20 KB */
+		tfm_ps_partition: partition@3c0000 {
+			label = "tfm-ps";
+			reg = <0x003C0000 0x00005000>;
+		};
+
+		/* Internal Trusted Storage: 16 KB */
+		tfm_its_partition: partition@3c5000 {
+			label = "tfm-its";
+			reg = <0x003C5000 0x00004000>;
+		};
+
+		/* OTP / NV Counters: 8 KB */
+		tfm_otp_partition: partition@3c9000 {
+			label = "tfm-otp-nv";
+			reg = <0x003C9000 0x00002000>;
+		};
+
+		storage_partition: partition@3e0000 {
+			label = "storage";
+			reg = <0x003E0000 0x00020000>;
+		};
+	};
+};

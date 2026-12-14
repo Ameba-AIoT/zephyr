@@ -102,7 +102,7 @@ function(zephyr_mcuboot_app_tasks_early)
               --length ${CONFIG_ROM_START_OFFSET} # 0x200 when enable mcuboot
               --from-head
               --no-align
-              --output-file ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.bin
+              --output-file ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.ameba.bin
     )
   else() # !rsip_enable
     set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
@@ -129,13 +129,13 @@ function(zephyr_mcuboot_app_tasks_early)
               --length ${CONFIG_ROM_START_OFFSET} # 0x200 when enable mcuboot
               --from-head
               --no-align
-              --output-file ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.bin
+              --output-file ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.ameba.bin
     )
   endif()
 endfunction()
 
 function(zephyr_mcuboot_app_tasks_late)
-  set(output ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME})
+  set(output ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.ameba)
 
   if("${output_prefix}" STREQUAL "")
     set(output_prefix zephyr)
@@ -171,18 +171,20 @@ if (CONFIG_BOOTLOADER_MCUBOOT)
     #
     # Must run after TF-A (consumes fip.bin) - guaranteed since this
     # SIGNING_SCRIPT is include()d at the very end of zephyr/CMakeLists.txt.
+    # The stapled image goes to zephyr.ameba.bin; zephyr.bin stays the raw image.
 
     ameba_rsip_read_manifest(rsip_enable image2_iv)
     if(rsip_enable)
       set(CONFIG_MCUBOOT_EXTRA_IMGTOOL_ARGS "${CONFIG_MCUBOOT_EXTRA_IMGTOOL_ARGS} --custom-tlv ${CONFIG_AMEBA_RSIP_IV_TYPE_IN_TLV} 0x${image2_iv}")
     endif()
 
+    include(${CMAKE_CURRENT_LIST_DIR}/ameba_layout.cmake)
     # ameba_layout.ld is static, so resolve its addresses at configure time.
     execute_process(
       COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
               --post-build-dir ${td}
               amebasmart_boot_assets resolve-addrs
-              --layout-file ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/amebasmart/ameba_layout.ld
+              --layout-file ${AMEBA_LAYOUT_FILE}
       OUTPUT_VARIABLE ameba_layout_addrs_raw
       RESULT_VARIABLE ameba_layout_addrs_rc
     )
@@ -206,11 +208,7 @@ if (CONFIG_BOOTLOADER_MCUBOOT)
     set(ameba_blobs_dir ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/zephyr/blobs/ameba/amebasmart/bin)
 
     # AmebaSmart: coex links into KM4 (project_hp); KM0 is never a coex build.
-    if(CONFIG_BT_COEXIST)
-      set(ameba_km4_blob km4_image2_all_coex.bin)
-    else()
-      set(ameba_km4_blob km4_image2_all.bin)
-    endif()
+    set(ameba_km4_blob km4_image2_all.bin)
     set(ameba_hal_platform_h ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/amebasmart/source/fwlib/include/hal_platform.h)
 
     set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
@@ -287,16 +285,24 @@ if (CONFIG_BOOTLOADER_MCUBOOT)
       COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
               --post-build-dir ${ameba_work_dir}
               pad --input-file ${ameba_work_dir}/app_raw.bin --value 0x0 --length 0x200
-              --from-head --no-align --output-file ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.bin
+              --from-head --no-align --output-file ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.ameba.bin
     )
   else()
     zephyr_mcuboot_app_tasks_early()
   endif()
-  include(${ZEPHYR_BASE}/cmake/mcuboot.cmake)
+  # Sign zephyr.ameba.bin with the generic script; KERNEL_NAME is scoped here.
+  function(ameba_mcuboot_sign)
+    set(KERNEL_NAME ${KERNEL_NAME}.ameba)
+    set(CONFIG_BUILD_OUTPUT_HEX n)
+    include(${ZEPHYR_BASE}/cmake/mcuboot.cmake)
+  endfunction()
+  ameba_mcuboot_sign()
   zephyr_mcuboot_app_tasks_late()
 else()
   # g2/dplus set this same SIGNING_SCRIPT under CONFIG_TFM_BL2 too.
   set(TFM_BINARY_DIR ${CMAKE_BINARY_DIR}/tfm)
+  dt_nodelabel(slot0_ns_node NODELABEL slot0_ns_partition REQUIRED)
+  dt_reg_size(ns_slot_size PATH ${slot0_ns_node})
   set(PREPROCESSED_FILE_NS "${TFM_BINARY_DIR}/bl2/ext/mcuboot/CMakeFiles/signing_layout_ns.dir/signing_layout_ns.o")
   set(TFM_MCUBOOT_DIR "${ZEPHYR_TRUSTED_FIRMWARE_M_MODULE_DIR}/bl2/ext/mcuboot")
   string(CONFIGURE ${CONFIG_TFM_KEY_FILE_NS} CONFIG_TFM_KEY_FILE_NS)
@@ -339,7 +345,7 @@ else()
     COMMAND ${PYTHON_EXECUTABLE} ${IMGTOOL} sign
           --version ${CONFIG_TFM_IMAGE_VERSION_NS}
           --header-size ${CONFIG_ROM_START_OFFSET}
-          --slot-size 0x80000
+          --slot-size ${ns_slot_size}
           --align 1
           --public-key-format full
           -k ${CONFIG_TFM_KEY_FILE_NS}

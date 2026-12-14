@@ -26,19 +26,45 @@ file(GLOB BIN_FILES "${ZEPHYR_HAL_REALTEK_MODULE_DIR}/zephyr/blobs/ameba/${CONFI
 if(BIN_FILES)
   include(${CMAKE_CURRENT_LIST_DIR}/../common/floader_sboot.cmake)
 
-  add_custom_target(raw.map ALL
-    DEPENDS ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map
-  )
-  add_custom_command(
-    OUTPUT ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map
-    COMMAND ${CMAKE_NM} ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} | sort > ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map
-    COMMAND ${CMAKE_OBJDUMP} -d ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} > ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.asm
-    COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/merge_bin.py ${PYTHON_SCRIPT_ARGS}
-    DEPENDS
-      ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME}
-      ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/manifest.json5
-      ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/merge_bin.py
-  )
+  if(CONFIG_TFM_BL2)
+    # Package the KM55NS blob and Zephyr NS image as one signed app.bin
+    set(ameba_prj_name RTL8720F)
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project)
+    file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/manifest.json5 DESTINATION ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project/)
+    file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/ameba_layout.ld DESTINATION ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project/)
+    execute_process(COMMAND_ERROR_IS_FATAL ANY
+      COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py helper manifest-fmt
+              --output-file ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project/manifest_formatted.json
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project
+    )
+    set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
+      COMMAND ${CMAKE_NM} ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} | sort > ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map
+      COMMAND ${CMAKE_OBJDUMP} -d ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} > ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.asm
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/images"
+    )
+    set_property(GLOBAL APPEND PROPERTY extra_post_build_byproducts ${KERNEL_NAME}.raw.map ${KERNEL_NAME}.asm)
+
+    set_target_properties(zephyr_property_target PROPERTIES SIGNING_SCRIPT
+      ${CMAKE_CURRENT_LIST_DIR}/../common/mcuboot_app_image.cmake)
+    set_target_properties(zephyr_property_target PROPERTIES ameba_output_prefix app)
+    set_target_properties(zephyr_property_target PROPERTIES ameba_soc_name ${ameba_prj_name})
+    set_target_properties(zephyr_property_target PROPERTIES origin_secondary_image
+      ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/zephyr/blobs/ameba/${CONFIG_SOC_SERIES}/bin/km55ns_image2_all.bin)
+  else()
+    add_custom_target(raw.map ALL
+      DEPENDS ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map
+    )
+    add_custom_command(
+      OUTPUT ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map
+      COMMAND ${CMAKE_NM} ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} | sort > ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map
+      COMMAND ${CMAKE_OBJDUMP} -d ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} > ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.asm
+      COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/merge_bin.py ${PYTHON_SCRIPT_ARGS}
+      DEPENDS
+        ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME}
+        ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/manifest.json5
+        ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/merge_bin.py
+    )
+  endif()
 else()
   message(WARNING "Missing Realtek blobs. Run: `west blobs fetch hal_realtek`")
 endif()

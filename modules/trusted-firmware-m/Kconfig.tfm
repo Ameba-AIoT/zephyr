@@ -41,6 +41,7 @@ config TFM_BOARD
 	default "$(ZEPHYR_BASE)/modules/trusted-firmware-m/nordic/nrf54lm20b_cpuapp" if SOC_NRF54LM20B_CPUAPP
 	default "realtek/rtl8721f_evb" if SOC_SERIES_AMEBAG2
 	default "realtek/rtl872xda_evb" if SOC_SERIES_AMEBADPLUS
+	default "realtek/rtl8720f_evb" if SOC_SERIES_RTL8720F
 	help
 	  The board name used for building TFM. Building with TFM requires that
 	  TFM has been ported to the given board/SoC.

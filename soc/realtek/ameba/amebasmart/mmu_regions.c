@@ -15,17 +15,19 @@ extern char __image2_backtrace_start__[];
 extern char __image2_backtrace_end__[];
 extern char _image_ram_end[];
 
-/*
- * REGION_PSRAM_IMAGE2 and REGION_DRAM_BEYOND are initialised with
- * size=0 (DRAM_BEYOND base from POINTER_TO_UINT(_image_ram_end)); soc_prep_hook patches sizes before z_arm_mmu_init walks
- * the table.  soc_prep_hook is only invoked when CONFIG_SOC_PREP_HOOK=y,
- * so make the dependency explicit.
- */
-BUILD_ASSERT(IS_ENABLED(CONFIG_SOC_PREP_HOOK),
-	     "amebasmart MMU table requires CONFIG_SOC_PREP_HOOK=y");
+/* Sizes from boot_section.ld: with XIP, arch_data_copy() would undo a runtime patch. */
+extern char __amebasmart_psram_image2_size[];
+extern char __amebasmart_dram_beyond_size[];
+#ifdef CONFIG_XIP
+extern char __amebasmart_xip_flash_hi_start[];
+extern char __amebasmart_xip_flash_hi_size[];
+#endif
 
 enum amebasmart_mmu_region_idx {
 	REGION_FLASH = 0,
+#ifdef CONFIG_XIP
+	REGION_FLASH_HIGH,
+#endif
 	REGION_SRAM,
 	REGION_IPC_RING,
 	REGION_PERIPHERAL,
@@ -38,12 +40,28 @@ enum amebasmart_mmu_region_idx {
 };
 
 static struct arm_mmu_region amebasmart_mmu_regions[REGION_COUNT] = {
+#ifndef CONFIG_XIP
 	/* Flash XIP 0x08000000 (128 MB), Normal Cacheable R. */
 	[REGION_FLASH] = MMU_REGION_FLAT_ENTRY(
 		"flash", 0x08000000, MB(128),
 		MT_NORMAL | MATTR_SHARED | MATTR_CACHE_OUTER_WB_WA |
 			MATTR_CACHE_INNER_WB_WA | MPERM_R |
 			MATTR_MAY_MAP_L1_SECTION),
+#else
+	/* Skip the XIP image MBs: a 1 MB section would replace their 4 KB L2 table. */
+	[REGION_FLASH] = MMU_REGION_FLAT_ENTRY(
+		"flash", 0x08000000, 0x0E000000 - 0x08000000,
+		MT_NORMAL | MATTR_SHARED | MATTR_CACHE_OUTER_WB_WA |
+			MATTR_CACHE_INNER_WB_WA | MPERM_R |
+			MATTR_MAY_MAP_L1_SECTION),
+
+	[REGION_FLASH_HIGH] = MMU_REGION_FLAT_ENTRY(
+		"flash_high", POINTER_TO_UINT(__amebasmart_xip_flash_hi_start),
+		POINTER_TO_UINT(__amebasmart_xip_flash_hi_size),
+		MT_NORMAL | MATTR_SHARED | MATTR_CACHE_OUTER_WB_WA |
+			MATTR_CACHE_INNER_WB_WA | MPERM_R |
+			MATTR_MAY_MAP_L1_SECTION),
+#endif
 
 	/* Internal SRAM 0x20000000–0x40000000 (512 MB), Normal Cacheable RW.
 	 * IPC ring (8 KB) inside this range is overridden below.
@@ -72,20 +90,22 @@ static struct arm_mmu_region amebasmart_mmu_regions[REGION_COUNT] = {
 			MATTR_CACHE_INNER_WB_WA | MPERM_R | MPERM_W |
 			MATTR_MAY_MAP_L1_SECTION),
 
-	/* ARMv7-A vector table @0x60300000, 4 KB, strongly-ordered R+X. */
+	/* ARMv7-A vector table page (rom_start), 4 KB, strongly-ordered R+X. */
 	[REGION_VECTOR_TABLE] = MMU_REGION_FLAT_ENTRY(
 		"vector_table", POINTER_TO_UINT(_vector_start), KB(4),
 		MT_STRONGLY_ORDERED | MPERM_R | MPERM_X),
 
-	/* HAL code in .psram_image2.text.data.  Size patched at boot. */
+	/* HAL code in .psram_image2.text.data. */
 	[REGION_PSRAM_IMAGE2] = MMU_REGION_FLAT_ENTRY(
-		"psram_image2", POINTER_TO_UINT(__image2_backtrace_start__), 0,
+		"psram_image2", POINTER_TO_UINT(__image2_backtrace_start__),
+		POINTER_TO_UINT(__amebasmart_psram_image2_size),
 		MT_NORMAL | MATTR_SHARED | MATTR_CACHE_OUTER_WB_nWA |
 			MATTR_CACHE_INNER_WB_nWA | MPERM_R | MPERM_X),
 
-	/* _image_ram_end - AMEBASMART_DRAM_END. Size patched at boot. */
+	/* _image_ram_end - AMEBASMART_DRAM_END. */
 	[REGION_DRAM_BEYOND] = MMU_REGION_FLAT_ENTRY(
-		"dram_beyond", POINTER_TO_UINT(_image_ram_end), 0,
+		"dram_beyond", POINTER_TO_UINT(_image_ram_end),
+		POINTER_TO_UINT(__amebasmart_dram_beyond_size),
 		MT_NORMAL | MATTR_SHARED | MATTR_CACHE_OUTER_WB_WA |
 			MATTR_CACHE_INNER_WB_WA | MPERM_R | MPERM_W),
 
@@ -100,16 +120,3 @@ const struct arm_mmu_config mmu_config = {
 	.num_regions = ARRAY_SIZE(amebasmart_mmu_regions),
 	.mmu_regions = amebasmart_mmu_regions,
 };
-
-/*
- * Setter wrappers so soc.c references regions by enum name, not index.
- */
-void amebasmart_mmu_set_psram_image2_size(size_t size)
-{
-	amebasmart_mmu_regions[REGION_PSRAM_IMAGE2].size = size;
-}
-
-void amebasmart_mmu_set_dram_beyond_size(uintptr_t image_ram_end)
-{
-	amebasmart_mmu_regions[REGION_DRAM_BEYOND].size = AMEBASMART_DRAM_END - image_ram_end;
-}

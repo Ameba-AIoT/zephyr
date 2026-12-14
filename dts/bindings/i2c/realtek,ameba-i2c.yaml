@@ -17,6 +17,14 @@ properties:
   clocks:
     required: true
 
+  ip-clock-frequency:
+    type: int
+    description: |
+      Frequency in Hz of the clock that feeds the I2C controller (the IP
+      clock). The driver derives the SCL high and low counts from it, so it
+      must match the clock the controller actually runs on. If absent, the
+      HAL default from I2C_StructInit() is used.
+
   interrupts:
     required: true
 

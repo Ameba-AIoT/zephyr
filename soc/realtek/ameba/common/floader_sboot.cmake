@@ -25,7 +25,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 
 file(MAKE_DIRECTORY "${floader_work_dir}")
 file(COPY "${soc_data_dir}/manifest.json5" DESTINATION "${floader_work_dir}")
-file(COPY "${soc_data_dir}/ameba_layout.ld" DESTINATION "${floader_work_dir}")
+include(${CMAKE_CURRENT_LIST_DIR}/ameba_layout.cmake)
+file(COPY "${AMEBA_LAYOUT_FILE}" DESTINATION "${floader_work_dir}")
 
 execute_process(
   COMMAND ${PYTHON_EXECUTABLE} ${axf2bin}

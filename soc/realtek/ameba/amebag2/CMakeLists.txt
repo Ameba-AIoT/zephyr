@@ -60,12 +60,7 @@ set(PYTHON_SCRIPT_ARGS
     --module-dir ${ZEPHYR_HAL_REALTEK_MODULE_DIR}
 )
 
-if(CONFIG_BT_COEXIST)
-    list(APPEND PYTHON_SCRIPT_ARGS --bt-coexist)
-    set(ameba_secondary_blob km4ns_image2_all_coex.bin)  # g2: coex links into KM4NS
-else()
-    set(ameba_secondary_blob km4ns_image2_all.bin)
-endif()
+set(ameba_secondary_blob km4ns_image2_all.bin)  # g2: KM4NS image, always the coex build
 
 #  west sign
 

@@ -5,7 +5,7 @@
  */
 
 #include <stdbool.h>
-#include "hci/hci_common.h"
+#include "hci/hci_controller.h"
 #include "hci/hci_if_zephyr.h"
 #include "hci/hci_transport.h"
 #include "hci_uart.h"

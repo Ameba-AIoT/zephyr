@@ -11,6 +11,9 @@ GROUP_START(PSRAM)
 		. = ALIGN(32);
 		_psram_bss_start = ABSOLUTE(.);
 		*(.psram.only.data*)
+#ifdef CONFIG_PSRAM_HEAP_STD
+		*malloc.c*(.noinit*)
+#endif
 		. = ALIGN(32);
 		_psram_bss_end = ABSOLUTE(.);
 		_psram_heap_start = ABSOLUTE(.);

@@ -1,0 +1,30 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+identifier: rtl8720f_evb/rtl8720f/ns
+name: Realtek rtl8720f evaluation board (TF-M non-secure variant)
+vendor: realtek
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+  - gnuarmemb
+ram: 252
+flash: 4096
+supported:
+  - pinctrl
+  - serial
+  - uart
+  - console
+  - clock_control
+  - dma
+  - spi
+  - i2c
+  - gpio
+  - counter
+  - rtc
+  - watchdog
+  - adc
+  - pwm
+  - flash
+  - entropy

@@ -59,6 +59,7 @@ struct i2c_ameba_data {
 struct i2c_ameba_config {
 	I2C_TypeDef *I2Cx;
 	uint32_t bitrate;
+	uint32_t ip_clk;
 	const struct pinctrl_dev_config *pcfg;
 	const clock_control_subsys_t clock_subsys;
 	const struct device *clock_dev;
@@ -367,6 +368,10 @@ static int i2c_ameba_configure(const struct device *dev, uint32_t dev_config)
 
 	I2C_StructInit(&I2C_InitStruct);
 
+	if (config->ip_clk != 0U) {
+		I2C_InitStruct.I2CIPClk = config->ip_clk;
+	}
+
 	if (dev_config & I2C_MODE_CONTROLLER) {
 		I2C_InitStruct.I2CMaster = I2C_MASTER_MODE;
 	} else {
@@ -657,6 +662,7 @@ static int i2c_ameba_init(const struct device *dev)
 		.I2Cx = (I2C_TypeDef *)DT_INST_REG_ADDR(n),                                        \
 		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),                                         \
 		.bitrate = DT_INST_PROP(n, clock_frequency),                                       \
+		.ip_clk = DT_INST_PROP_OR(n, ip_clock_frequency, 0),                               \
 		.clock_dev = DEVICE_DT_GET(DT_INST_CLOCKS_CTLR(n)),                                \
 		.clock_subsys = (clock_control_subsys_t)DT_INST_CLOCKS_CELL(n, idx),               \
 		AMEBA_I2C_IRQ_HANDLER_FUNC(n)};                                                    \

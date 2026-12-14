@@ -165,7 +165,15 @@ static bool soc_cpu1_in_wfe(void)
 	return (cpu1_parked != 0U) && ((ca32->CA32_C0_CPU_STATUS & CA32_STANDBYWFE_CORE1) != 0U);
 }
 
+#if defined(CONFIG_XIP) && (CONFIG_MP_MAX_NUM_CPUS > 1)
+#define SOC_CPU1_PARK_IN_RAM 1
+/* IRQs are masked here, so ack flash gates from RAM (woken by SEV). */
+extern void amebasmart_flash_pg_park(void);
+
+SRAMDRAM_ONLY_TEXT_SECTION __noinline static void soc_cpu1_park(void)
+#else
 static void soc_cpu1_park(void)
+#endif
 {
 	unsigned int key = arch_irq_lock();
 
@@ -174,6 +182,12 @@ static void soc_cpu1_park(void)
 	__asm__ volatile("dsb");
 
 	do {
+#ifdef SOC_CPU1_PARK_IN_RAM
+		amebasmart_flash_pg_park();
+		if (cpu1_release != 0U) {
+			break;
+		}
+#endif
 		__asm__ volatile("wfe");
 	} while (cpu1_release == 0U);
 

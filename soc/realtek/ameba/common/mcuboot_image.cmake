@@ -9,7 +9,8 @@ set(td ${CMAKE_BINARY_DIR}/${CONFIG_SOC_SERIES}_gcc_project)
 
 # Copy layout and manifest as merge_bin.py did
 file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/manifest.json5 DESTINATION ${td}/)
-file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/ameba_layout.ld DESTINATION ${td}/)
+include(${CMAKE_CURRENT_LIST_DIR}/ameba_layout.cmake)
+file(COPY ${AMEBA_LAYOUT_FILE} DESTINATION ${td}/)
 
 set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
     COMMAND ${CMAKE_NM} ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} | sort > ${ZEPHYR_BINARY_DIR}/${KERNEL_NAME}.raw.map

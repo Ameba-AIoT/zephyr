@@ -9,7 +9,6 @@
 /* Include <soc.h> before <ameba_soc.h> to avoid redefining unlikely() macro */
 #include <soc.h>
 #include <ameba_soc.h>
-#include <ameba_audio_hw_usrcfg.h>
 
 #include <zephyr/audio/dmic.h>
 #include <zephyr/drivers/i2s.h>
@@ -22,6 +21,9 @@
 #define LOG_LEVEL CONFIG_AUDIO_DMIC_LOG_LEVEL
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(dmic_ameba);
+
+/* DMIC hardware steady time after the clock is enabled */
+#define AMEBA_DMIC_STEADY_TIME_MS 100
 
 struct dmic_ameba_config {
 	const struct device *comm_master;
@@ -216,7 +218,7 @@ int dmic_ameba_configure(const struct device *dev, struct dmic_cfg *cfg)
 	} else {
 		AUDIO_CODEC_SetDmicClk(DMIC_2P5M, ENABLE);
 	}
-	k_msleep(AUDIO_HW_DMIC_STEADY_TIME); /* DMIC hardware steady time */
+	k_msleep(AMEBA_DMIC_STEADY_TIME_MS);
 
 	/* ADC digital volume gain*/
 	AUDIO_CODEC_SetADCVolume(ADC1, 0x2f);

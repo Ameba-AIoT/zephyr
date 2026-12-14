@@ -32,12 +32,7 @@ set(PYTHON_SCRIPT_ARGS
     --module-dir ${ZEPHYR_HAL_REALTEK_MODULE_DIR}
 )
 
-if(CONFIG_BT_COEXIST)
-    list(APPEND PYTHON_SCRIPT_ARGS --bt-coexist)
-    set(ameba_secondary_blob km0_image2_all_coex.bin)  # dplus: coex links into KM0
-else()
-    set(ameba_secondary_blob km0_image2_all.bin)
-endif()
+set(ameba_secondary_blob km0_image2_all.bin)  # dplus: KM0 image, always the coex build
 
 #  west sign
 

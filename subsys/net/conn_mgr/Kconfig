@@ -55,6 +55,50 @@ config CONNECTIVITY_WIFI_MGMT_APPLICATION
 	help
 	  The application defines its own implementation of CONNECTIVITY_WIFI_MGMT.
 
+config CONNECTIVITY_WIFI_MGMT_GENERIC
+	bool "Generic connectivity backend for wifi_mgmt drivers"
+	select WIFI_CREDENTIALS
+	select WIFI_CREDENTIALS_CONNECT_STORED
+	help
+	  conn_mgr_if_connect() associates using the networks stored with
+	  wifi_credentials ("wifi cred add"), retries with backoff until the
+	  connect timeout, reconnects after an unintended link loss when the
+	  iface is persistent, and reports timeouts and fatal errors to conn_mgr.
+	  The driver has to follow the contract documented in
+	  include/zephyr/net/conn_mgr/connectivity_wifi_mgmt.h.
+
 endchoice
+
+if CONNECTIVITY_WIFI_MGMT_GENERIC
+
+config NET_CONNECTION_MANAGER_WIFI_AUTO_CONNECT
+	bool "Connect automatically when the interface comes up"
+	help
+	  Let conn_mgr call connect as soon as a bound Wi-Fi interface is
+	  admin-up. When disabled, the application calls conn_mgr_if_connect().
+
+config NET_CONNECTION_MANAGER_WIFI_CONNECT_TIMEOUT
+	int "Default connect timeout (seconds)"
+	default WIFI_CREDENTIALS_CONNECT_STORED_CONNECTION_TIMEOUT
+	range 0 3600
+	help
+	  Initial conn_mgr timeout of each bound Wi-Fi interface. An attempt that
+	  has not succeeded by then raises NET_EVENT_CONN_IF_TIMEOUT. 0 means keep
+	  retrying forever. Can be changed at runtime with conn_mgr_if_set_timeout().
+
+config NET_CONNECTION_MANAGER_WIFI_RETRY_MIN_S
+	int "First retry delay after a failed association (seconds)"
+	default 1
+	range 1 60
+
+config NET_CONNECTION_MANAGER_WIFI_RETRY_MAX_S
+	int "Maximum retry delay after failed associations (seconds)"
+	default 8
+	range NET_CONNECTION_MANAGER_WIFI_RETRY_MIN_S 255
+	help
+	  Retry delays within one attempt double from
+	  NET_CONNECTION_MANAGER_WIFI_RETRY_MIN_S up to this value.
+
+endif # CONNECTIVITY_WIFI_MGMT_GENERIC
 
 endif # NET_CONNECTION_MANAGER

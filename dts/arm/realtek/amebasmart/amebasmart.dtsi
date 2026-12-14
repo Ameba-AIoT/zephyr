@@ -170,6 +170,7 @@
 			interrupts = <GIC_SPI 55 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
 			clocks = <&rcc AMEBA_I2C1_CLK>;
 			clock-frequency = <I2C_BITRATE_STANDARD>;
+			ip-clock-frequency = <DT_FREQ_M(100)>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -181,6 +182,7 @@
 			interrupts = <GIC_SPI 56 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
 			clocks = <&rcc AMEBA_I2C2_CLK>;
 			clock-frequency = <I2C_BITRATE_STANDARD>;
+			ip-clock-frequency = <DT_FREQ_M(100)>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -528,6 +530,7 @@
 			interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
 			clocks = <&rcc AMEBA_I2C0_CLK>;
 			clock-frequency = <I2C_BITRATE_STANDARD>;
+			ip-clock-frequency = <DT_FREQ_M(20)>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -602,4 +605,14 @@
 		status = "disabled";
 	};
 
+};
+
+/ {
+	/* Playback path of the codec: SPORT0 feeds the DAC through the codec I2S0 port */
+	codec_dac: codec-dac {
+		compatible = "realtek,ameba-codec-dac";
+		clocks = <&rcc AMEBA_AC_CLK>;
+		i2s = <&i2s0>;
+		status = "disabled";
+	};
 };

@@ -38,17 +38,6 @@ static struct k_thread ameba_wifi_event_thread;
 K_THREAD_STACK_DEFINE(ameba_wifi_conn_stack, CONFIG_AMEBA_WIFI_CONNECT_STACK_SIZE);
 static struct k_work_q ameba_wifi_conn_wq;
 static struct k_work ameba_wifi_conn_work;
-
-struct ameba_wifi_conn_req {
-	uint8_t ssid[WIFI_SSID_MAX_LEN];
-	uint8_t ssid_len;
-	uint8_t psk[MAX(WIFI_PSK_MAX_LEN, WIFI_SAE_PSWD_MAX_LEN) + 1];
-	uint8_t psk_len;
-	uint8_t channel;
-	/* Generation this request belongs to, see ameba_conn_gen */
-	uint32_t gen;
-};
-
 static struct ameba_wifi_conn_req ameba_conn_req;
 
 /*
@@ -62,22 +51,6 @@ static struct net_mgmt_event_callback ameba_dhcp_cb;
 
 static int dev_init_done;
 static unsigned char if_init_idx;
-
-#ifndef CONFIG_SINGLE_CORE_WIFI
-extern int (*rx_callback_ptr)(uint8_t idx, void *buffer, uint16_t len);
-extern void (*tx_read_pkt_ptr)(void *pkt_addr, void *data, size_t length);
-
-static void skb_read_pkt(void *pkt_addr, void *data, size_t length)
-{
-	net_pkt_read((struct net_pkt *)pkt_addr, data, length);
-}
-
-static void ameba_wifi_internal_reg_rxcb(uint32_t idx, void *cb)
-{
-	rx_callback_ptr = cb;
-	tx_read_pkt_ptr = skb_read_pkt;
-}
-#endif
 
 /* called in mgmt_thread in net_mgmt */
 static void wifi_event_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_event,
@@ -295,6 +268,86 @@ uint8_t *ameba_wifi_get_gw(uint8_t idx)
 	return (uint8_t *)&ipv4->gw;
 }
 
+/* Map an SDK RTW_80211_* wireless mode onto the highest Zephyr link mode it includes */
+static enum wifi_link_mode ameba_wifi_wireless_mode(uint8_t wmode)
+{
+	if (wmode & RTW_80211_AX) {
+		return WIFI_6;
+	} else if (wmode & RTW_80211_AC) {
+		return WIFI_5;
+	} else if (wmode & RTW_80211_N) {
+		return WIFI_4;
+	} else if (wmode & RTW_80211_G) {
+		return WIFI_3;
+	} else if (wmode & RTW_80211_A) {
+		return WIFI_2;
+	} else if (wmode & RTW_80211_B) {
+		return WIFI_1;
+	}
+	return WIFI_LINK_MODE_UNKNOWN;
+}
+
+/* Convert an SDK enum rtw_rate code into Mbps, 0 if unknown */
+static float ameba_wifi_rate_mbps(uint8_t rate)
+{
+	const uint16_t *vht_rate_x10 =
+		ameba_vht_rate_x10[wifi_user_config.sgi ? AMEBA_GI_SHORT : AMEBA_GI_LONG];
+
+	if (rate >= RTW_RATE_HE1SS_MCS0 &&
+	    rate < RTW_RATE_HE1SS_MCS0 + ARRAY_SIZE(ameba_he_rate_x10)) {
+		return ameba_he_rate_x10[rate - RTW_RATE_HE1SS_MCS0] / 10.0f;
+	}
+
+	if (rate >= RTW_RATE_VHT1SS_MCS0 && rate < RTW_RATE_VHT1SS_MCS0 + AMEBA_VHT_MCS_NUM) {
+		return vht_rate_x10[rate - RTW_RATE_VHT1SS_MCS0] / 10.0f;
+	}
+
+	if (rate >= RTW_RATE_MCS0 && rate < RTW_RATE_MCS0 + AMEBA_HT_MCS_NUM) {
+		return vht_rate_x10[rate - RTW_RATE_MCS0] / 10.0f;
+	}
+
+	/* Legacy (CCK/OFDM) codes are the rate in units of 500 kbps */
+	if (rate >= RTW_RATE_1M && rate <= RTW_RATE_54M) {
+		return rate / 2.0f;
+	}
+
+	return 0.0f;
+}
+
+static enum wifi_security_type ameba_wifi_security_type(uint32_t rtw_security,
+							enum wifi_mfp_options *mfp)
+{
+	*mfp = WIFI_MFP_DISABLE;
+
+	switch (rtw_security & ~ENTERPRISE_ENABLED) {
+	case RTW_SECURITY_OPEN:
+		return WIFI_SECURITY_TYPE_NONE;
+	case RTW_SECURITY_WEP_PSK:
+	case RTW_SECURITY_WEP_SHARED:
+		return WIFI_SECURITY_TYPE_WEP;
+	case RTW_SECURITY_WPA_TKIP_PSK:
+	case RTW_SECURITY_WPA_AES_PSK:
+	case RTW_SECURITY_WPA_MIXED_PSK:
+		return WIFI_SECURITY_TYPE_WPA_PSK;
+	case RTW_SECURITY_WPA2_TKIP_PSK:
+	case RTW_SECURITY_WPA2_AES_PSK:
+	case RTW_SECURITY_WPA2_MIXED_PSK:
+	case RTW_SECURITY_WPA2_AES_CMAC:
+		return WIFI_SECURITY_TYPE_PSK;
+	case RTW_SECURITY_WPA_WPA2_TKIP_PSK:
+	case RTW_SECURITY_WPA_WPA2_AES_PSK:
+	case RTW_SECURITY_WPA_WPA2_MIXED_PSK:
+	case RTW_SECURITY_WPA2_WPA3_MIXED:
+	case RTW_SECURITY_WPA3_OWE:
+		return WIFI_SECURITY_TYPE_WPA_AUTO_PERSONAL;
+	case RTW_SECURITY_WPA3_AES_PSK:
+		*mfp = WIFI_MFP_REQUIRED;
+		return WIFI_SECURITY_TYPE_SAE;
+	default:
+		return WIFI_SECURITY_TYPE_UNKNOWN;
+	}
+}
+
 static int ameba_scan_done_cb(unsigned int scanned_AP_num, void *user_data)
 {
 	struct wifi_scan_result res;
@@ -322,56 +375,23 @@ static int ameba_scan_done_cb(unsigned int scanned_AP_num, void *user_data)
 			struct rtw_scan_result *scanned_AP_info =
 				(struct rtw_scan_result *)(scan_buf +
 							   i * (sizeof(struct rtw_scan_result)));
-			int ssid_len = MIN(scanned_AP_info->SSID.len, WIFI_SSID_MAX_LEN);
+			int ssid_len = MIN(scanned_AP_info->ssid.len, WIFI_SSID_MAX_LEN);
 
 			memset(&res, 0, sizeof(struct wifi_scan_result));
 			res.ssid_length = ssid_len;
-			memcpy(res.ssid, scanned_AP_info->SSID.val, ssid_len);
+			memcpy(res.ssid, scanned_AP_info->ssid.val, ssid_len);
 			res.rssi = scanned_AP_info->signal_strength;
 			res.channel = scanned_AP_info->channel;
-			memcpy(res.mac, scanned_AP_info->BSSID.octet, WIFI_MAC_ADDR_LEN);
+			memcpy(res.mac, scanned_AP_info->bssid.octet, WIFI_MAC_ADDR_LEN);
 			res.mac_length = WIFI_MAC_ADDR_LEN;
-			res.security = WIFI_SECURITY_TYPE_NONE;
 			if (res.channel > 14) {
 				res.band = WIFI_FREQ_BAND_5_GHZ;
 			} else {
 				res.band = WIFI_FREQ_BAND_2_4_GHZ;
 			}
 
-			switch (scanned_AP_info->security & ~ENTERPRISE_ENABLED) {
-			case RTW_SECURITY_OPEN:
-				res.security = WIFI_SECURITY_TYPE_NONE;
-				break;
-			case RTW_SECURITY_WEP_PSK:
-			case RTW_SECURITY_WEP_SHARED:
-				res.security = WIFI_SECURITY_TYPE_WEP;
-				break;
-			case RTW_SECURITY_WPA_TKIP_PSK:
-			case RTW_SECURITY_WPA_AES_PSK:
-			case RTW_SECURITY_WPA_MIXED_PSK:
-				res.security = WIFI_SECURITY_TYPE_WPA_PSK;
-				break;
-			case RTW_SECURITY_WPA2_TKIP_PSK:
-			case RTW_SECURITY_WPA2_AES_PSK:
-			case RTW_SECURITY_WPA2_MIXED_PSK:
-			case RTW_SECURITY_WPA2_AES_CMAC:
-				res.security = WIFI_SECURITY_TYPE_PSK;
-				break;
-			case RTW_SECURITY_WPA_WPA2_TKIP_PSK:
-			case RTW_SECURITY_WPA_WPA2_AES_PSK:
-			case RTW_SECURITY_WPA_WPA2_MIXED_PSK:
-			case RTW_SECURITY_WPA2_WPA3_MIXED:
-			case RTW_SECURITY_WPA3_OWE:
-				res.security = WIFI_SECURITY_TYPE_WPA_AUTO_PERSONAL;
-				break;
-			case RTW_SECURITY_WPA3_AES_PSK:
-				res.security = WIFI_SECURITY_TYPE_SAE;
-				res.mfp = WIFI_MFP_REQUIRED;
-				break;
-			default:
-				res.security = WIFI_SECURITY_TYPE_UNKNOWN;
-				break;
-			}
+			res.security =
+				ameba_wifi_security_type(scanned_AP_info->security, &res.mfp);
 
 			ameba_data[STA_WLAN_INDEX].scan_cb(ameba_wifi_iface[STA_WLAN_INDEX], 0,
 							   &res);
@@ -411,6 +431,23 @@ static int ameba_wifi_join_fail_status(int32_t reason)
 	}
 }
 
+static int ameba_wifi_status(const struct device *dev, struct wifi_iface_status *status);
+
+/*
+ * Notify NET_EVENT_WIFI_IFACE_STATUS subscribers of a STA state change.
+ * ameba_wifi_status() does a blocking SDK query only while connected
+ */
+static void ameba_wifi_raise_sta_status(void)
+{
+	struct net_if *iface = ameba_wifi_iface[STA_WLAN_INDEX];
+	struct wifi_iface_status status = {0};
+
+	/* Reuse the iface_status handler so the event matches "wifi status" */
+	(void)ameba_wifi_status(net_if_get_device(iface), &status);
+
+	wifi_mgmt_raise_iface_status_event(iface, &status);
+}
+
 static void ameba_wifi_sta_connected(void)
 {
 	struct ameba_wifi_runtime *data = &ameba_data[STA_WLAN_INDEX];
@@ -446,6 +483,8 @@ static void ameba_wifi_sta_connected(void)
 	if (!IS_ENABLED(CONFIG_RTK_WIFI_STA_AUTO_DHCPV4)) {
 		wifi_mgmt_raise_connect_result_event(iface, 0);
 	}
+
+	ameba_wifi_raise_sta_status();
 }
 
 static void ameba_wifi_sta_disconnected(const struct ameba_wifi_event_sta_disconnected *disc)
@@ -472,12 +511,15 @@ static void ameba_wifi_sta_disconnected(const struct ameba_wifi_event_sta_discon
 		net_if_dormant_on(iface);
 		data->state = RTK_STA_STARTED;
 		LOG_INF("Wi-Fi link lost, reason %d", disc->reason);
-		wifi_mgmt_raise_disconnect_result_event(iface, 0);
+		/* Non-zero tells an unintended loss from an app disconnect (status 0) */
+		wifi_mgmt_raise_disconnect_result_event(iface, WIFI_REASON_DISCONN_UNSPECIFIED);
+		ameba_wifi_raise_sta_status();
 	} else if (prev_state == RTK_STA_CONNECTING) {
 		data->state = RTK_STA_STARTED;
 		LOG_INF("Wi-Fi association failed, reason %d", disc->reason);
 		wifi_mgmt_raise_connect_result_event(iface,
 						     ameba_wifi_join_fail_status(disc->reason));
+		ameba_wifi_raise_sta_status();
 	}
 }
 
@@ -545,6 +587,8 @@ static int ameba_wifi_disconnect(const struct device *dev)
 	data->state = RTK_STA_STARTED;
 
 	wifi_mgmt_raise_disconnect_result_event(iface, ret);
+	/* Not connected any more, so this takes no blocking SDK query */
+	ameba_wifi_raise_sta_status();
 
 	return ret;
 }
@@ -758,7 +802,13 @@ static int ameba_wifi_status(const struct device *dev, struct wifi_iface_status 
 {
 	struct ameba_wifi_runtime *data = dev->data;
 	uint8_t idx = data->if_idx;
-	uint32_t security_type;
+	uint32_t security_type = RTW_SECURITY_OPEN;
+	uint8_t ssid_len = 0, wmode = 0;
+	int channel = 0;
+	union rtw_phy_stats phy_stats;
+	union rtw_traffic_stats stats = {0};
+
+	status->link_mode = WIFI_LINK_MODE_UNKNOWN;
 
 	if (idx == STA_WLAN_INDEX && data->state >= RTK_STA_CONNECTED) {
 		status->state = WIFI_STATE_COMPLETED;
@@ -767,11 +817,19 @@ static int ameba_wifi_status(const struct device *dev, struct wifi_iface_status 
 		status->state = WIFI_SAP_IFACE_ENABLED;
 		status->iface_mode = WIFI_MODE_AP;
 	} else {
+		/* Do not rely on the caller having zeroed the struct */
+		status->state =
+			(idx == STA_WLAN_INDEX) ? WIFI_STATE_DISCONNECTED : WIFI_SAP_IFACE_DISABLED;
 		return 0;
 	}
 
-	wifi_get_setting_zephyr(idx, status->ssid, (uint8_t *)&status->ssid_len, status->bssid,
-				&status->channel, &security_type);
+	if (wifi_get_setting_zephyr(idx, status->ssid, &ssid_len, status->bssid, &channel,
+				    &security_type) != 0) {
+		LOG_ERR("Failed to get Wi-Fi setting for iface %d", idx);
+		return -EIO;
+	}
+	status->ssid_len = ssid_len;
+	status->channel = channel;
 
 	if (status->channel > 14) {
 		status->band = WIFI_FREQ_BAND_5_GHZ;
@@ -779,26 +837,24 @@ static int ameba_wifi_status(const struct device *dev, struct wifi_iface_status 
 		status->band = WIFI_FREQ_BAND_2_4_GHZ;
 	}
 
-	status->link_mode = WIFI_LINK_MODE_UNKNOWN;
-	status->mfp = WIFI_MFP_DISABLE;
-
-	switch (security_type) {
-	case RTW_SECURITY_WPA_AES_PSK:
-	case RTW_SECURITY_WPA2_AES_PSK:
-		status->security = WIFI_SECURITY_TYPE_PSK;
-		break;
-	case RTW_SECURITY_WPA3_AES_PSK:
-	case RTW_SECURITY_WPA3_OWE:
-		status->security = WIFI_SECURITY_TYPE_SAE;
-		status->mfp = WIFI_MFP_REQUIRED;
-		break;
-	case RTW_SECURITY_OPEN:
-		status->security = WIFI_SECURITY_TYPE_NONE;
-		break;
-	default:
-		LOG_ERR("unkonwn security type");
-		break;
+	if (idx == STA_WLAN_INDEX) {
+		wifi_get_phy_stats(STA_WLAN_INDEX, NULL, &phy_stats);
+		status->rssi = (int)phy_stats.sta.rssi;
+		wifi_get_wireless_mode(&wmode);
 	}
+
+	status->security = ameba_wifi_security_type(security_type, &status->mfp);
+	if (wmode) {
+		status->link_mode = ameba_wifi_wireless_mode(wmode);
+	}
+
+	if (idx == STA_WLAN_INDEX) {
+		if (wifi_get_traffic_stats(STA_WLAN_INDEX, &stats) == 0) {
+			status->current_phy_tx_rate =
+				ameba_wifi_rate_mbps(stats.sta.cur_tx_data_rate);
+		}
+	}
+
 	return 0;
 }
 
@@ -815,7 +871,6 @@ static void ameba_wifi_init(struct net_if *iface)
 	dev_data->if_idx = if_init_idx;
 
 	if (if_init_idx == STA_WLAN_INDEX) {
-		wlan_int_enable();
 		wifi_init();
 
 		int retries = 1000;
@@ -829,7 +884,7 @@ static void ameba_wifi_init(struct net_if *iface)
 	}
 
 	/* Start interface when we are actually connected with Wi-Fi network */
-	wifi_get_mac_address(if_init_idx, (struct _rtw_mac_t *)dev_data->mac_addr, 1);
+	wifi_get_mac_address(if_init_idx, (struct rtw_mac *)dev_data->mac_addr, 1);
 
 	/* Assign link local address. */
 	net_if_set_link_addr(iface, dev_data->mac_addr, 6, NET_LINK_ETHERNET);
@@ -843,10 +898,6 @@ static void ameba_wifi_init(struct net_if *iface)
 		net_eth_carrier_on(iface);
 		dev_data->state = RTK_STA_STARTED;
 	}
-
-#ifndef CONFIG_SINGLE_CORE_WIFI
-	ameba_wifi_internal_reg_rxcb(0, eth_rtk_rx);
-#endif
 
 	nm->mgd_ifaces[if_init_idx].iface = NULL;
 	if (if_init_idx == STA_WLAN_INDEX) {
@@ -891,6 +942,124 @@ static int ameba_wifi_dev_init(const struct device *dev)
 	return 0;
 }
 
+/* Center frequency in MHz of a 2.4 GHz or 5 GHz channel number, 0 if unknown */
+static unsigned short ameba_wifi_chan_to_freq(uint8_t channel)
+{
+	if (channel == 14) {
+		return 2484;
+	}
+	if (channel >= 1 && channel <= 13) {
+		return 2407 + 5 * channel;
+	}
+	if (channel >= 32 && channel <= 177) {
+		return 5000 + 5 * channel;
+	}
+	return 0;
+}
+
+/* 5 GHz channels that require DFS (radar detection): U-NII-2A and U-NII-2C */
+static bool ameba_wifi_chan_is_dfs(uint8_t channel)
+{
+	return (channel >= 52 && channel <= 64) || (channel >= 100 && channel <= 144);
+}
+
+static int ameba_wifi_reg_domain_get(struct wifi_reg_domain *reg_domain)
+{
+	struct rtw_country_code_table cc = {0};
+	struct rtw_channel_list *ch_list;
+	unsigned int num = 0;
+	int ret = 0;
+
+	if (wifi_get_countrycode(&cc) != 0) {
+		LOG_ERR("Failed to get country code");
+		return -EIO;
+	}
+
+	reg_domain->country_code[0] = cc.char2[0];
+	reg_domain->country_code[1] = cc.char2[1];
+
+	/* The channel list is only filled in when the caller provides a buffer */
+	if (reg_domain->chan_info == NULL) {
+		reg_domain->num_channels = 0;
+		return 0;
+	}
+
+	/* 85 bytes, keep it off the caller's stack */
+	ch_list = k_malloc(sizeof(*ch_list));
+	if (ch_list == NULL) {
+		return -ENOMEM;
+	}
+	memset(ch_list, 0, sizeof(*ch_list));
+
+	if (wifi_get_channel_list(ch_list) != 0) {
+		LOG_ERR("Failed to get channel list");
+		ret = -EIO;
+		goto out;
+	}
+
+	for (unsigned int i = 0; i < MIN(ch_list->ch_num, RTW_MAX_CHANNEL_NUM); i++) {
+		uint8_t channel = ch_list->ch_info[i].channel;
+		unsigned short freq = ameba_wifi_chan_to_freq(channel);
+		struct wifi_reg_chan_info *ci;
+
+		if (freq == 0) {
+			continue;
+		}
+
+		ci = &reg_domain->chan_info[num++];
+		memset(ci, 0, sizeof(*ci));
+		ci->center_frequency = freq;
+		ci->supported = 1;
+		ci->passive_only =
+			(ch_list->ch_info[i].scan_type == AMEBA_RTW_SCAN_PASSIVE) ? 1 : 0;
+		ci->dfs = ameba_wifi_chan_is_dfs(channel) ? 1 : 0;
+		/* The SDK does not report the per-channel power limit */
+		ci->max_power = 0;
+	}
+	reg_domain->num_channels = num;
+
+out:
+	k_free(ch_list);
+	return ret;
+}
+
+static int ameba_wifi_reg_domain_set(struct wifi_reg_domain *reg_domain)
+{
+	uint8_t cc[WIFI_COUNTRY_CODE_LEN];
+	int ret;
+
+	/* The SDK has no notion of "force", it always applies the requested code */
+	memcpy(cc, reg_domain->country_code, sizeof(cc));
+
+	ret = wifi_set_countrycode(cc);
+	if (ret == 0) {
+		return 0;
+	}
+
+	LOG_ERR("Failed to set country code %c%c (%d)", cc[0], cc[1], ret);
+
+	switch (ret) {
+	case -RTK_ERR_BADARG:
+		/* Not in ameba_wifi_country_code_table_usrcfg.c */
+		return -EINVAL;
+	case -RTK_ERR_NOMEM:
+		return -ENOMEM;
+	default:
+		return -EIO;
+	}
+}
+
+static int ameba_wifi_reg_domain(const struct device *dev, struct wifi_reg_domain *reg_domain)
+{
+	ARG_UNUSED(dev);
+
+	if (reg_domain->oper == WIFI_MGMT_SET) {
+		return ameba_wifi_reg_domain_set(reg_domain);
+	}
+
+	return ameba_wifi_reg_domain_get(reg_domain);
+}
+
 #if defined(CONFIG_NET_STATISTICS_WIFI)
 static int ameba_wifi_stats(const struct device *dev, struct net_stats_wifi *stats)
 {
@@ -911,6 +1080,7 @@ static const struct wifi_mgmt_ops ameba_wifi_mgmt = {
 #if defined(CONFIG_NET_STATISTICS_WIFI)
 	.get_stats = ameba_wifi_stats,
 #endif
+	.reg_domain = ameba_wifi_reg_domain,
 };
 
 static const struct net_wifi_mgmt_offload rtk_api = {

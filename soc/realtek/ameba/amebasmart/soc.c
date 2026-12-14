@@ -17,38 +17,7 @@
 #include <zephyr/sys/barrier.h>
 #include <zephyr/spinlock.h>
 
-#include "mmu_regions.h"
-
 #define VECTOR_ADDRESS ((uintptr_t)_vector_start)
-
-/* Set runtime MMU region sizes (linker symbols cannot be used in static initialisers). */
-extern char _image_ram_end[];
-
-void soc_prep_hook(void)
-{
-	uintptr_t start = (uintptr_t)__image2_backtrace_start__;
-	uintptr_t end = (uintptr_t)__image2_backtrace_end__;
-
-	__ASSERT_NO_MSG((start & 0xfff) == 0);
-	__ASSERT_NO_MSG(end > start);
-
-	if ((start & 0xfff) != 0 || end <= start) {
-		return;
-	}
-
-	amebasmart_mmu_set_psram_image2_size((size_t)(end - start));
-
-	uintptr_t img_end = (uintptr_t)_image_ram_end;
-
-	__ASSERT_NO_MSG((img_end & 0xfff) == 0);
-	__ASSERT_NO_MSG(img_end < AMEBASMART_DRAM_END);
-
-	if ((img_end & 0xfff) != 0 || img_end >= AMEBASMART_DRAM_END) {
-		return;
-	}
-
-	amebasmart_mmu_set_dram_beyond_size(img_end);
-}
 
 uint64_t vGetGenericTimerFreq(void)
 {
@@ -71,22 +40,75 @@ static volatile uint32_t flash_pg_flag;
 static struct k_spinlock flash_pg_lock;
 static k_spinlock_key_t flash_pg_lock_key;
 
+#ifdef CONFIG_XIP
+/* flash_pg_flag: active gate generation (0 = none); flash_pg_ack: generation acked from RAM. */
+static volatile uint32_t flash_pg_ack;
+static uint32_t flash_pg_gen;
+
+/* Runs from RAM with IRQs masked. */
+SRAMDRAM_ONLY_TEXT_SECTION
+void amebasmart_flash_pg_park(void)
+{
+	uint32_t gen;
+
+	while ((gen = flash_pg_flag) != 0U) {
+		flash_pg_ack = gen;
+		__DSB();
+		while (flash_pg_flag == gen) {
+			__WFE();
+		}
+	}
+}
+
+/* Mask IRQs: _isr_wrapper re-enables them, and nested ISRs run from flash. */
+SRAMDRAM_ONLY_TEXT_SECTION
+static void flash_pg_ipi_handler(const void *arg)
+{
+	ARG_UNUSED(arg);
+
+	unsigned int key = arch_irq_lock();
+
+	amebasmart_flash_pg_park();
+
+	arch_irq_unlock(key);
+}
+
+#if defined(CONFIG_PM)
+extern volatile int amebasmart_cpu1_state;
+#endif
+
+/* Core1 is in TF-A's hold loop (cannot ack) until PSCI CPU_ON. */
+static volatile bool flash_pg_cpu1_held;
+
+/* Core1 cannot ack: held in TF-A before CPU_ON, or powered off for cluster PG. */
+static bool flash_pg_cpu_offline(unsigned int cpu)
+{
+	if (cpu != 1U) {
+		return false;
+	}
+	if (flash_pg_cpu1_held) {
+		return true;
+	}
+#if defined(CONFIG_PM)
+	CA32_TypeDef *ca32 = CA32_BASE;
+
+	return (amebasmart_cpu1_state == CPU1_HOTPLUG) &&
+	       ((CA32_GET_STANDBYWFE(ca32->CA32_C0_CPU_STATUS) & BIT(cpu)) != 0U);
+#else
+	return false;
+#endif
+}
+#else
 /* SGI#2 handler: spin in WFE until Core0 clears flash_pg_flag. */
 static void flash_pg_ipi_handler(const void *arg)
 {
 	ARG_UNUSED(arg);
 
-#if defined(CONFIG_XIP)
-	/* Flush stale XIP TLB/BTAC entries (only needed when XIP remaps flash). */
-	__set_TLBIALL(0);
-	__set_BPIALL(0);
-	barrier_dsync_fence_full();
-#endif
-
 	while (flash_pg_flag) {
 		__WFE();
 	}
 }
+#endif /* CONFIG_XIP */
 
 /* Core1 stays isolated until soc_cpu_power_on() in z_smp_init(), i.e. after
  * POST_KERNEL flash users such as the FatFs fstab automount, and again after
@@ -104,13 +126,32 @@ void vPortGateOtherCore(void)
 {
 	/* Acquire flash lock; key saved globally for vPortWakeOtherCore. */
 	flash_pg_lock_key = k_spin_lock(&flash_pg_lock);
-	CA32_TypeDef *ca32 = CA32_BASE;
 
-#if defined(CONFIG_XIP)
-	/* Flush local TLB/BTAC (only needed when XIP remapping is active). */
-	__set_TLBIALL(0);
-	__set_BPIALL(0);
-#endif
+#ifdef CONFIG_XIP
+	unsigned int other = (arch_curr_cpu()->id + 1U) % arch_num_cpus();
+	uint32_t gen = ++flash_pg_gen;
+
+	if (gen == 0U) {
+		gen = flash_pg_gen = 1U;
+	}
+	flash_pg_flag = gen;
+	barrier_dsync_fence_full();
+
+	if (flash_pg_core_isolated(other)) {
+		return;
+	}
+
+	/* SEV wakes a core already in WFE with IRQs masked (pm.c CPU1 park). */
+	gic_raise_sgi(FLASH_PG_SGI, 0ULL, (uint16_t)BIT(other));
+	__SEV();
+
+	while (flash_pg_ack != gen) {
+		if (flash_pg_cpu_offline(other)) {
+			break;
+		}
+	}
+#else
+	CA32_TypeDef *ca32 = CA32_BASE;
 
 	flash_pg_flag = 1U;
 	barrier_dsync_fence_full();
@@ -127,6 +168,7 @@ void vPortGateOtherCore(void)
 
 	while (!(CA32_GET_STANDBYWFE(ca32->CA32_C0_CPU_STATUS) & BIT(other_cpu))) {
 	}
+#endif /* CONFIG_XIP */
 }
 
 void vPortWakeOtherCore(void)
@@ -148,22 +190,6 @@ void vPortWakeOtherCore(void)
 }
 
 #endif /* CONFIG_SMP && CONFIG_MP_MAX_NUM_CPUS > 1 */
-
-void xlat_flash_region_device(void)
-{
-#if defined(CONFIG_ARM_MMU) && defined(CONFIG_XIP)
-	arch_mem_map((void *)0x08000000U, 0x08000000U, 0x10000000U - 0x08000000U,
-		     K_MEM_CACHE_NONE | K_MEM_DIRECT_MAP);
-#endif
-}
-
-void xlat_flash_region_xip(void)
-{
-#if defined(CONFIG_ARM_MMU) && defined(CONFIG_XIP)
-	arch_mem_map((void *)0x08000000U, 0x08000000U, 0x10000000U - 0x08000000U,
-		     K_MEM_CACHE_WB | K_MEM_PERM_EXEC | K_MEM_DIRECT_MAP);
-#endif
-}
 
 void relocate_vector_table(void)
 {
@@ -265,6 +291,10 @@ void soc_cpu_power_on(uint32_t cpu_mpid)
 		return;
 	}
 
+#if defined(CONFIG_XIP) && (CONFIG_MP_MAX_NUM_CPUS > 1)
+	flash_pg_cpu1_held = true;
+#endif
+
 	/* 1. Assert Core1 reset */
 	ca32->CA32_C0_RST_CTRL &= ~(CA32_NCOREPORESET(0x2) | CA32_NCORERESET(0x2));
 
@@ -297,6 +327,12 @@ void soc_cpu_power_on(uint32_t cpu_mpid)
 
 	/* Wait for Core1 to reach ATF WFE hold-loop (~7 µs DRAM; 40 µs margin). */
 	DelayUs(40);
+
+#if defined(CONFIG_XIP) && (CONFIG_MP_MAX_NUM_CPUS > 1)
+	/* PSCI CPU_ON follows. */
+	flash_pg_cpu1_held = false;
+	barrier_dsync_fence_full();
+#endif
 }
 
 /* Per-CPU interrupt setup on secondary cores.  PPI priorities are banked per CPU and

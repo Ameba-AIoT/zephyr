@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+config AUDIO_CODEC_AMEBA
+	bool "Ameba audio codec DAC playback support"
+	default y
+	depends on DT_HAS_REALTEK_AMEBA_CODEC_DAC_ENABLED
+	select I2S
+	select GPIO
+	help
+	  Enable the playback path of the Ameba internal audio codec: the
+	  SPORT feeds the codec DAC, which drives the line out or the
+	  headphone out.

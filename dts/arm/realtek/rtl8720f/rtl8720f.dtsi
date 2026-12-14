@@ -14,6 +14,14 @@
 #include <zephyr/dt-bindings/i2c/i2c.h>
 #include <zephyr/dt-bindings/power/rtl8720f_power.h>
 
+/* TF-M //ns SRAM split, must match NS_RAM_ALIAS_BASE in TF-M flash_layout.h */
+#define TFM_SRAM_NS_TOP     0x20061000  /* hard top: KM55NS IPC RAM / image base */
+#define TFM_SRAM_BL2_START  0x20002000  /* SDK KM55TZ_IMG1_RAM_SATRT */
+#define TFM_SRAM_BL2_SIZE   0x8000      /* BL2 RAM window */
+#define TFM_S_DATA_SIZE     0x18000     /* TF-M S_DATA_SIZE, non-regression build */
+#define TFM_NS_RAM_BASE     (TFM_SRAM_BL2_START + TFM_SRAM_BL2_SIZE + TFM_S_DATA_SIZE)
+#define TFM_NS_RAM_SIZE     (TFM_SRAM_NS_TOP - TFM_NS_RAM_BASE)
+
 / {
 	cpus {
 		#address-cells = <1>;
@@ -52,6 +60,11 @@
 		sram0: memory@20003020 {
 			compatible = "mmio-sram";
 			reg = <0x20003020 0x5dfe0>;
+		};
+
+		sram0_ns: memory@20022000 {
+			compatible = "mmio-sram";
+			reg = <TFM_NS_RAM_BASE TFM_NS_RAM_SIZE>;
 		};
 
 		/* Boot ROM stack, free once Zephyr runs; holds the ISR stack. */

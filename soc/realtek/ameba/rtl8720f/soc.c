@@ -13,9 +13,11 @@
 
 extern void z_arm_reset(void);
 
-/* The ameba bootloader jumps to RamStartFun and, on a wake from PG, to RamWakeupFun. */
+/* The ameba bootloader jumps to RamStartFun and, on a wake from PG, to RamWakeupFun.
+ * VectorNS is read only by a TrustZone SDK bootloader, which is not used here.
+ */
 IMAGE2_ENTRY_SECTION
-RAM_START_FUNCTION __used Img2EntryFun0 = {z_arm_reset, z_arm_reset, (uint32_t)RomVectorTable};
+RAM_START_FUNCTION __used Img2EntryFun0 = {z_arm_reset, z_arm_reset, 0};
 
 /* Boot ROM leaves MSPLIM set; clear it before any push. Naked: no stack yet. */
 __attribute__((naked)) void soc_early_reset_hook(void)

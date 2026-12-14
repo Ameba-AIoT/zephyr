@@ -1,0 +1,54 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  AMEBA audio codec DAC playback path.
+
+  The playback half of the internal audio codec: the SPORT given by
+  i2s feeds the codec DAC, which drives the line out (speaker
+  through the board amplifier) or the headphone out. The record half is
+  the realtek,ameba-codec DMIC node.
+
+  The application streams the PCM data with the I2S API of the SPORT and
+  controls the codec with the audio codec API: audio_codec_configure(),
+  audio_codec_start_output(), audio_codec_stop_output() and the
+  AUDIO_PROPERTY_OUTPUT_VOLUME / AUDIO_PROPERTY_OUTPUT_MUTE properties.
+
+compatible: "realtek,ameba-codec-dac"
+
+include: base.yaml
+
+properties:
+  clocks:
+    required: true
+
+  i2s:
+    type: phandle
+    required: true
+    description: |
+      The SPORT feeding the codec DAC through the codec I2S0 port, i2s0.
+      The application streams the playback data with the I2S API of it.
+
+  output:
+    type: string
+    default: "line-out"
+    enum:
+      - "line-out"
+      - "headphone"
+    description: |
+      Analog output of the DAC: the differential line out, which feeds the
+      speaker amplifier of the board, or the single-ended headphone out.
+
+  amp-gpios:
+    type: phandle-array
+    description: |
+      Shutdown control of the external speaker amplifier, active level
+      enables it. Driven by audio_codec_start_output() and
+      audio_codec_stop_output().
+
+  amp-enable-delay-ms:
+    type: int
+    default: 90
+    description: |
+      Settling time of the amplifier after it is enabled, before the audio
+      is unmuted.

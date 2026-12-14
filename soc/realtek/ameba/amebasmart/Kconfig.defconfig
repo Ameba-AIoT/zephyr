@@ -33,9 +33,6 @@ config TIMER_READS_ITS_FREQUENCY_AT_RUNTIME
 config DYNAMIC_INTERRUPTS
 	default y
 
-config SOC_PREP_HOOK
-	default y
-
 config SOC_EARLY_INIT_HOOK
 	default y
 

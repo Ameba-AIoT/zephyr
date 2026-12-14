@@ -4,40 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/dts-v1/;
-
-#include <realtek/rtl8720f/rtl8720f.dtsi>
-#include "rtl8720f_evb-pinctrl.dtsi"
-
-/ {
-	model = "Realtek RTL8720F EVB";
-	compatible = "realtek,rtl8720f_evb";
-
-	chosen {
-		zephyr,console = &loguart;
-		zephyr,shell-uart = &loguart;
-		zephyr,sram = &sram0;
-		zephyr,flash = &flash0;
-		zephyr,entropy = &trng;
-		zephyr,flash-controller = &spic;
-	};
-};
-
-&loguart {
-	status = "okay";
-};
-
-&gpioa {
-	status = "okay";
-};
-
-&spic {
-	status = "okay";
-};
-
-&trng {
-	status = "okay";
-};
+#include "rtl8720f_evb_common.dts"
 
 &flash0 {
 	reg = <0x04000020 DT_SIZE_M(4)>;

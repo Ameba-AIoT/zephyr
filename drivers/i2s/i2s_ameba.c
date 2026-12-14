@@ -161,6 +161,7 @@ static void i2s_ameba_tx_ring_reset(struct i2s_ameba_data *data)
 	sys_cache_data_flush_range(data->tx_ring, CONFIG_I2S_AMEBA_TX_RING_SIZE);
 	data->tx_wr = 0;
 	data->tx_rd = 0;
+	data->tx_rd_ahead = false;
 	data->tx_dma_ready = false;
 	k_sem_reset(&data->tx_free);
 	for (int i = 0; i < CONFIG_I2S_TX_BLOCK_COUNT; i++) {
@@ -351,10 +352,41 @@ static void i2s_ameba_dma_tx_cb(const struct device *dma_dev, void *user_data, u
 	}
 #endif
 
-	n = MIN(n, data->tx_wr - data->tx_rd);
-	while (n--) {
-		i2s_ameba_tx_slot_release(data);
+	k_spinlock_key_t key = k_spin_lock(&data->tx_ring_lock);
+	uint32_t queued = data->tx_wr - data->tx_rd;
+
+	/*
+	 * After an underrun tx_rd is one slot ahead of the DMA, so a callback while the DMA is
+	 * still in its slot reads as a whole lap less one: nothing is sent yet.
+	 */
+	if (data->tx_rd_ahead) {
+		if (n == CONFIG_I2S_TX_BLOCK_COUNT - 1U) {
+			k_spin_unlock(&data->tx_ring_lock, key);
+			return;
+		}
+		data->tx_rd_ahead = false;
 	}
+
+	while ((n > 0U) && (queued > 0U)) {
+		i2s_ameba_tx_slot_release(data);
+		n--;
+		queued--;
+	}
+
+	/*
+	 * An underrun while running: the cyclic DMA keeps sending the released slots, which hold
+	 * zeros, instead of the stream stopping with no one to start it again. The DMA has gone n
+	 * slots past the last written one, the next block goes to the slot after the one it is in.
+	 */
+	if ((stream->state == I2S_STATE_RUNNING) && !stream->last_block &&
+	    i2s_ameba_tx_ring_empty(data)) {
+		data->tx_rd += n + 1U;
+		data->tx_wr = data->tx_rd;
+		data->tx_rd_ahead = true;
+		k_spin_unlock(&data->tx_ring_lock, key);
+		return;
+	}
+	k_spin_unlock(&data->tx_ring_lock, key);
 
 	if (stream->last_block || i2s_ameba_tx_ring_empty(data) ||
 	    (stream->state != I2S_STATE_RUNNING && stream->state != I2S_STATE_STOPPING)) {
@@ -1347,7 +1379,16 @@ static int i2s_ameba_write(const struct device *dev, void *mem_block, size_t siz
 
 	/* Writers take the free slots in turn */
 	k_mutex_lock(&data->tx_lock, K_FOREVER);
-	slot = i2s_ameba_tx_slot(data, data->tx_wr);
+	{
+		/*
+		 * The DMA callback moves tx_wr on an underrun, while no slot is taken: read it
+		 * after the slot is, under the lock the callback moves it with
+		 */
+		k_spinlock_key_t key = k_spin_lock(&data->tx_ring_lock);
+
+		slot = i2s_ameba_tx_slot(data, data->tx_wr);
+		k_spin_unlock(&data->tx_ring_lock, key);
+	}
 	if (i2s_ameba_two_fifos(data)) {
 		i2s_ameba_block_to_slot(data, slot, mem_block, size);
 	} else {
@@ -1355,7 +1396,12 @@ static int i2s_ameba_write(const struct device *dev, void *mem_block, size_t siz
 		memset(slot + size, 0, stream->cfg.block_size - size);
 	}
 	sys_cache_data_flush_range(slot, stream->cfg.block_size);
-	data->tx_wr++;
+	{
+		k_spinlock_key_t key = k_spin_lock(&data->tx_ring_lock);
+
+		data->tx_wr++;
+		k_spin_unlock(&data->tx_ring_lock, key);
+	}
 
 	/*
 	 * Describe the ring to the DMA before START, building the list takes longer than the

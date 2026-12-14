@@ -32,9 +32,15 @@ if (CONFIG_BUILD_WITH_TFA)
     # ATF's platform_def.h includes platform_autoconf.h from this directory
     set(TFA_AUTOCONFIG_DIR ${CMAKE_BINARY_DIR}/menuconfig/project_ap)
     file(MAKE_DIRECTORY ${TFA_AUTOCONFIG_DIR})
+    # platform_def.h selects its memory layout from this macro.
+    if(CONFIG_AMEBASMART_IMG2_FLASH)
+      set(TFA_IMG2_MODE "CONFIG_IMG2_FLASH")
+    else()
+      set(TFA_IMG2_MODE "CONFIG_IMG2_PSRAM")
+    endif()
     file(WRITE ${TFA_AUTOCONFIG_DIR}/platform_autoconf.h
       "/* Stub platform_autoconf.h for Zephyr ATF build */\n"
-      "#define CONFIG_IMG2_PSRAM 1\n"
+      "#define ${TFA_IMG2_MODE} 1\n"
     )
 
     # Create symlinks that TF-A platform.mk expects:
@@ -85,6 +91,23 @@ if (CONFIG_BUILD_WITH_TFA)
   endif()
 
   if(CONFIG_SOC_SERIES_AMEBASMART)
+    # BL33 is objcopy'd from zephyr.elf.
+    set(TFA_BL33 ${TFA_BINARY_DIR}/bl33.bin)
+    set(_bl33_args -O binary --gap-fill ${CONFIG_BUILD_GAP_FILL_PATTERN})
+    if(CONFIG_XIP)
+      # BL33 is only the RAM part; zephyr.bin is the flash XIP image.
+      math(EXPR _bl33_psram_image2 "${CONFIG_SRAM_BASE_ADDRESS} + 0x1000"
+           OUTPUT_FORMAT HEXADECIMAL)
+      list(APPEND _bl33_args -j rom_start -j .psram_image2.text.data
+           --change-section-lma rom_start=${CONFIG_SRAM_BASE_ADDRESS}
+           --change-section-lma .psram_image2.text.data=${_bl33_psram_image2})
+    else()
+      list(APPEND _bl33_args --remove-section=.comment --remove-section=COMMON)
+    endif()
+    set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
+        COMMAND ${CMAKE_OBJCOPY} ${_bl33_args}
+                ${CMAKE_BINARY_DIR}/zephyr/${KERNEL_ELF_NAME} ${TFA_BL33}
+    )
     set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
         COMMAND ${CMAKE_COMMAND} -E env
             make -C ${ZEPHYR_TRUSTED_FIRMWARE_A_MODULE_DIR}
@@ -92,10 +115,11 @@ if (CONFIG_BUILD_WITH_TFA)
             CROSS_COMPILE=${CROSS_COMPILE}
             PROJECT_DIR=${TFA_PROJECT_DIR}
             BUILD_BASE=${TFA_BINARY_DIR}
-            BL33=${CMAKE_BINARY_DIR}/zephyr/${KERNEL_BIN_NAME}
+            BL33=${TFA_BL33}
             SOC_DIR=${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/amebasmart/source/fwlib/include
             bl1 image
     )
+    set_property(GLOBAL APPEND PROPERTY extra_post_build_byproducts ${TFA_BL33})
   else()
     set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
         COMMAND make -C ${ZEPHYR_TRUSTED_FIRMWARE_A_MODULE_DIR}

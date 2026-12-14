@@ -1,0 +1,22 @@
+/*
+ * Copyright (c) 2026 Realtek Semiconductor Corp.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "rtl8730e_evb.dts"
+
+/* CA32_BL3_DRAM_NS of the SDK CONFIG_IMG2_FLASH layout (= TF-A NS_DRAM0). */
+/delete-node/ &dram0;
+
+/ {
+	dram0: memory@60088000 {
+		device_type = "memory";
+		compatible = "mmio-sram";
+		reg = <0x60088000 0x778000>;
+	};
+
+	chosen {
+		zephyr,sram = &dram0;
+	};
+};
