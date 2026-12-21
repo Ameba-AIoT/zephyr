@@ -4,9 +4,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-description: Realtek RTL8201FR Ethernet PHY device
+description: Realtek RTL8201F Ethernet PHY device
 
-compatible: "realtek,rtl8201fr"
+compatible: "realtek,rtl8201f"
 
 include: ethernet-phy.yaml
 

@@ -118,9 +118,14 @@
 	};
 	/* Select the corresponding pin group according to the PCB design. */
 	ethernet_default0: ethernet_default0 {
+		/* RMII_RXERR is a strap of the PHY, it must be low at reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 4, AMEBA_RMII)>;
+			bias-pull-down;
+		};
+
 		group1 {
-			pinmux = <AMEBA_PINMUX('B', 4, AMEBA_RMII)>,
-				 <AMEBA_PINMUX('B', 5, AMEBA_RMII)>,
+			pinmux = <AMEBA_PINMUX('B', 5, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 6, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 7, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 8, AMEBA_RMII)>,
@@ -138,12 +143,23 @@
 				 <AMEBA_PINMUX('B', 3, AMEBA_RMII_MDIO)>;
 			bias-pull-up;
 		};
+
+		/* Same pad as in ethernet_default0, low before the PHY is reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 4, AMEBA_RMII)>;
+			bias-pull-down;
+		};
 	};
 
 	ethernet_default1: ethernet_default1 {
+		/* RMII_RXERR is a strap of the PHY, it must be low at reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 17, AMEBA_RMII)>;
+			bias-pull-down;
+		};
+
 		group1 {
-			pinmux = <AMEBA_PINMUX('B', 17, AMEBA_RMII)>,
-				 <AMEBA_PINMUX('B', 14, AMEBA_RMII)>,
+			pinmux = <AMEBA_PINMUX('B', 14, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 15, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 16, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 13, AMEBA_RMII)>,
@@ -161,12 +177,23 @@
 				 <AMEBA_PINMUX('B', 23, AMEBA_RMII_MDIO)>;
 			bias-pull-up;
 		};
+
+		/* Same pad as in ethernet_default1, low before the PHY is reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 17, AMEBA_RMII)>;
+			bias-pull-down;
+		};
 	};
 
 	ethernet_default2: ethernet_default2 {
+		/* RMII_RXERR is a strap of the PHY, it must be low at reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 25, AMEBA_RMII)>;
+			bias-pull-down;
+		};
+
 		group1 {
-			pinmux = <AMEBA_PINMUX('B', 25, AMEBA_RMII)>,
-				 <AMEBA_PINMUX('B', 26, AMEBA_RMII)>,
+			pinmux = <AMEBA_PINMUX('B', 26, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 27, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 28, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('B', 29, AMEBA_RMII)>,
@@ -184,12 +211,23 @@
 				 <AMEBA_PINMUX('B', 24, AMEBA_RMII_MDIO)>;
 			bias-pull-up;
 		};
+
+		/* Same pad as in ethernet_default2, low before the PHY is reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 25, AMEBA_RMII)>;
+			bias-pull-down;
+		};
 	};
 
 	ethernet_default3: ethernet_default3 {
+		/* RMII_RXERR is a strap of the PHY, it must be low at reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 17, AMEBA_RMII)>;
+			bias-pull-down;
+		};
+
 		group1 {
-			pinmux = <AMEBA_PINMUX('B', 17, AMEBA_RMII)>,
-				 <AMEBA_PINMUX('C', 5, AMEBA_RMII)>,
+			pinmux = <AMEBA_PINMUX('C', 5, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('C', 2, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('C', 3, AMEBA_RMII)>,
 				 <AMEBA_PINMUX('C', 4, AMEBA_RMII)>,
@@ -206,6 +244,12 @@
 			pinmux = <AMEBA_PINMUX('A', 25, AMEBA_RMII_MDC)>,
 				 <AMEBA_PINMUX('A', 26, AMEBA_RMII_MDIO)>;
 			bias-pull-up;
+		};
+
+		/* Same pad as in ethernet_default3, low before the PHY is reset */
+		group2 {
+			pinmux = <AMEBA_PINMUX('B', 17, AMEBA_RMII)>;
+			bias-pull-down;
 		};
 	};
 	//ledc_default: ledc_default {

@@ -6,24 +6,43 @@ config MDIO_AMEBA
 	default y
 	depends on DT_HAS_REALTEK_AMEBA_MDIO_ENABLED
 	help
-	  Enable AMEBA MCU Family MDIO driver.
+	  Enable AMEBA MCU Family MDIO driver. It owns the MDC and MDIO pins and the access to the
+	  MDIO bus, and it sets up the clocks that the MDIO engine and the PHY need.
 
 if MDIO_AMEBA
 
-choice ETH_AMEBA_CLK_DIRECTION
-	prompt "Ameba Phy Clock Source"
-	default ETH_AMEBA_MAC_TO_PHY_50M
+choice ETH_AMEBA_PHY_CLK
+	prompt "RMII reference clock of the PHY"
+	default ETH_AMEBA_PHY_CLK_SOC_50M
+	help
+	  Where the reference clock of the RMII comes from. Only one side drives REF_CLK. The EXTCLK
+	  pin is not part of the RMII pinmux, it is named with the ext-clk-pin property of the MDIO
+	  node.
 
-config ETH_AMEBA_MAC_TO_PHY_50M
-	bool "MAC TO PHY 50MHZ"
+config ETH_AMEBA_PHY_CLK_SOC_50M
+	bool "50 MHz output of the SoC"
+	help
+	  The MAC runs from the 50 MHz divided down from an on-chip PLL. The SoC outputs 50 MHz on
+	  the EXTCLK pin, the PHY has no crystal. REF_CLK is driven by the MAC.
 
-config ETH_AMEBA_MAC_TO_PHY_25M
-	bool "MAC TO PHY 25MHZ"
+config ETH_AMEBA_PHY_CLK_SOC_25M
+	bool "25 MHz output of the SoC"
+	help
+	  The MAC runs from the 50 MHz divided down from an on-chip PLL. The SoC outputs 25 MHz on
+	  the EXTCLK pin, the PHY has no crystal. REF_CLK is driven by the MAC.
 
+config ETH_AMEBA_PHY_CLK_PHY_XTAL
+	bool "Crystal of the PHY"
+	help
+	  The MAC runs from the 50 MHz divided down from an on-chip PLL. The PHY runs from its own
+	  crystal and the EXTCLK pin is not used. REF_CLK is driven by the PHY.
 
-config ETH_AMEBA_PHY_INTERNAL_XTAL
-	bool "PHY INTERNAL XTAL"
+config ETH_AMEBA_PHY_CLK_EXT_50M
+	bool "External 50 MHz on the EXTCLK pin"
+	help
+	  One external 50 MHz source feeds the MAC through the EXTCLK pin and the PHY. The EXTCLK
+	  pin is an input. REF_CLK is driven by the PHY.
 
 endchoice
 
-endif
+endif # MDIO_AMEBA

@@ -8,21 +8,37 @@ config I2C_AMEBA
 	default y
 	depends on DT_HAS_REALTEK_AMEBA_I2C_ENABLED
 	select PINCTRL
-	# the ASYNC implementation requires a DMA controller
 	help
 	  Enables the AMEBA I2C driver
 
-config I2C_AMEBA_INTERRUPT
-	bool "Ameba I2C Interrupt Support"
-	depends on I2C_AMEBA
-	default n
-	help
-	  Enable Interrupt support for the I2C Driver
+if I2C_AMEBA
 
-config I2C_ASYNC_API
-	bool "Ameba I2C DMA Support"
-	depends on I2C_AMEBA
-	select DMA
-	default n
+choice I2C_AMEBA_XFER_MODE
+	prompt "Ameba I2C transfer mode"
+	default I2C_AMEBA_POLLING
 	help
-	  Enable DMQ support for the I2C Driver
+	  Select how the driver moves data between memory and the I2C FIFOs.
+
+config I2C_AMEBA_POLLING
+	bool "Polling"
+	help
+	  The calling thread polls the FIFOs until the transfer is done.
+
+config I2C_AMEBA_INTERRUPT
+	bool "Interrupt"
+	help
+	  The FIFOs are serviced from the I2C interrupt while the calling
+	  thread waits. Target mode is not supported in this mode.
+
+config I2C_AMEBA_DMA
+	bool "DMA"
+	# AmebaSmart I2C has no DMA mode.
+	depends on !SOC_SERIES_AMEBASMART
+	select DMA
+	help
+	  Each message is moved by one GDMA block. The I2C node needs rx and tx
+	  entries in dmas, and the DMA controller must be enabled.
+
+endchoice
+
+endif # I2C_AMEBA

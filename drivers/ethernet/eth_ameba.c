@@ -10,72 +10,66 @@
 
 #include <ethernet/eth_stats.h>
 #include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/pinctrl.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/phy.h>
-#include <zephyr/drivers/pinctrl.h>
 #include <zephyr/random/random.h>
-#include <zephyr/cache.h>
 #include <zephyr/kernel.h>
 #include "eth.h"
 
-#define ETH_TODO 0
-
-/* defined in soc kconfig */
-#define CONFIG_ETH_RX_DES_NUM   4
-#define CONFIG_ETH_TX_DES_NUM   4
-/* Defines the size (unit: Bytes) of each Tx descriptor*/
-#define CONFIG_ETH_TX_DESC_SIZE 20
-/* Defines the size (unit: Bytes) of each Rx descriptor*/
-#define CONFIG_ETH_RX_DESC_SIZE 16
-
 LOG_MODULE_REGISTER(eth_ameba, CONFIG_ETHERNET_LOG_LEVEL);
 
-#define MAC_RESET_TIMEOUT_MS 100
+BUILD_ASSERT((CONFIG_ETH_AMEBA_DESC_NUM & (CONFIG_ETH_AMEBA_DESC_NUM - 1)) == 0,
+	     "CONFIG_ETH_AMEBA_DESC_NUM must be a power of two");
 
-#define ETH_AMEBA_CAPS                                                                             \
-	(ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE | ETHERNET_HW_VLAN |                         \
-	 ETHERNET_HW_TX_CHKSUM_OFFLOAD | ETHERNET_HW_VLAN_TAG_STRIP | ETHERNET_PRIORITY_QUEUES |   \
-	 ETHERNET_PROMISC_MODE)
+/* The RMII interrupt, and the PHY address on the MDIO bus */
+#define ETH_AMEBA_PHY_NODE  DT_INST_PHANDLE(0, phy_handle)
+#define ETH_AMEBA_PHY_ADDR  DT_REG_ADDR(ETH_AMEBA_PHY_NODE)
+/* The MDIO bus the PHY sits on, its driver owns the MDC and MDIO pins */
+#define ETH_AMEBA_MDIO_NODE DT_BUS(ETH_AMEBA_PHY_NODE)
 
-uint8_t tx_descriptors[CONFIG_ETH_TX_DES_NUM][sizeof(ETH_TxDescTypeDef)] __nocache __aligned(32);
+#define ETH_AMEBA_CAPS (ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE)
 
-uint8_t rx_descriptors[CONFIG_ETH_RX_DES_NUM][sizeof(ETH_RxDescTypeDef)] __nocache __aligned(32);
-struct eth_ameba_dma_data {
+/* Used when neither the devicetree nor the OTP holds a MAC address */
+#define ETH_AMEBA_DEFAULT_OUI 0x00, 0xE0, 0x4C
 
-	ETH_TxDescTypeDef *eth_ameba_tx_descriptors;
-	ETH_RxDescTypeDef *eth_ameba_rx_descriptors;
+/* The descriptors and the packet buffers are shared with the DMA, keep them out of the cache */
+static uint8_t tx_descriptors[CONFIG_ETH_AMEBA_DESC_NUM][ETH_TX_DESC_SIZE] __nocache __aligned(32);
+static uint8_t rx_descriptors[CONFIG_ETH_AMEBA_DESC_NUM][ETH_RX_DESC_SIZE] __nocache __aligned(32);
+static uint8_t tx_pkt_buf[CONFIG_ETH_AMEBA_DESC_NUM][ETH_MAX_BUF_SIZE] __nocache __aligned(32);
+static uint8_t rx_pkt_buf[CONFIG_ETH_AMEBA_DESC_NUM][ETH_MAX_BUF_SIZE] __nocache __aligned(32);
 
-	__aligned(32) uint8_t rx_buf[CONFIG_ETH_RX_DES_NUM][NET_ETH_MAX_FRAME_SIZE];
-	__aligned(32) uint8_t tx_buf[CONFIG_ETH_TX_DES_NUM][NET_ETH_MAX_FRAME_SIZE];
+/*
+ * The PHY driver of the HAL reaches the PHY through these, only inside Ethernet_Init(). That runs
+ * before the timer of the PHY driver of Zephyr fires for the first time, so there is no lock.
+ */
+static const struct eth_mdio_ops eth_ameba_mdio_ops = {
+	.mdio_read = Ethernet_ReadPhyReg,
+	.mdio_write = Ethernet_WritePhyReg,
 };
 
 struct eth_ameba_dev_config {
-	ETHERNET_TypeDef *base;
 	const struct device *clock_dev;
 	clock_control_subsys_t clock_subsys;
 	const struct pinctrl_dev_config *pcfg;
+	const struct device *mdio_dev;
+	const struct device *phy_dev;
 	void (*config_irq)(void);
 };
 
 struct eth_ameba_dev_data {
 	struct net_if *iface;
-	ETH_InitTypeDef *eth_ameba_init;
-	uint8_t mac_addr[6];
-
-	/*emac_hal_context_t hal;*/
-	struct eth_ameba_dma_data *dma;
-	uint8_t txb[NET_ETH_MAX_FRAME_SIZE];
-	uint8_t rxb[NET_ETH_MAX_FRAME_SIZE];
+	ETH_InitTypeDef handle;
+	struct eth_phy_dev phy;
+	uint8_t mac_addr[NET_ETH_ADDR_LEN];
 
 	struct k_sem rx_sem;
 	struct k_mutex tx_mutex;
+
 	K_KERNEL_STACK_MEMBER(rx_thread_stack, CONFIG_ETH_AMEBA_RX_THREAD_STACK_SIZE);
 	struct k_thread rx_thread;
 };
-
-static const struct device *eth_ameba_phy_dev = DEVICE_DT_GET(DT_INST_PHANDLE(0, phy_handle));
-static const uint8_t eth_ameba_phy_addr = DT_REG_ADDR(DT_INST_PHANDLE(0, phy_handle));
 
 static enum ethernet_hw_caps eth_ameba_caps(const struct device *dev)
 {
@@ -86,111 +80,114 @@ static enum ethernet_hw_caps eth_ameba_caps(const struct device *dev)
 static int eth_ameba_set_config(const struct device *dev, enum ethernet_config_type type,
 				const struct ethernet_config *config)
 {
-
 	struct eth_ameba_dev_data *const dev_data = dev->data;
-	int ret = -ENOTSUP;
-	LOG_DBG("set config type = %x\n", type);
+
 	switch (type) {
 	case ETHERNET_CONFIG_TYPE_MAC_ADDRESS:
-		LOG_DBG("Setting MAC address\n");
 		memcpy(dev_data->mac_addr, config->mac_address.addr, NET_ETH_ADDR_LEN);
 		Ethernet_SetMacAddr(dev_data->mac_addr);
-		net_if_set_link_addr(dev_data->iface, dev_data->mac_addr,
-				     sizeof(dev_data->mac_addr), NET_LINK_ETHERNET);
-		ret = 0;
-		break;
-	case ETHERNET_CONFIG_TYPE_RX_CHECKSUM_SUPPORT:
-		ret = 0;
-		break;
-	case ETHERNET_CONFIG_TYPE_TX_CHECKSUM_SUPPORT:
-		ret = 0;
-		break;
+		return net_if_set_link_addr(dev_data->iface, dev_data->mac_addr,
+					    sizeof(dev_data->mac_addr), NET_LINK_ETHERNET);
 	case ETHERNET_CONFIG_TYPE_FILTER:
+		/* The MAC accepts all multicast frames, there is no list to keep */
 		return 0;
 	default:
-		break;
+		return -ENOTSUP;
 	}
-
-	return ret;
 }
 
 static int eth_ameba_send(const struct device *dev, struct net_pkt *pkt)
 {
 	struct eth_ameba_dev_data *dev_data = dev->data;
+	ETH_PktMetaDef meta = {0};
 	size_t len = net_pkt_get_len(pkt);
-	u8 *rmii_buf = NULL;
+	uint8_t *buf;
+	int ret = 0;
+
+	if (len > ETH_MAX_BUF_SIZE) {
+		LOG_ERR("TX frame too large: %zu", len);
+		return -EMSGSIZE;
+	}
 
 	k_mutex_lock(&dev_data->tx_mutex, K_FOREVER);
-	if (net_pkt_read(pkt, dev_data->txb, len)) {
-		k_mutex_unlock(&dev_data->tx_mutex);
-		return -EIO;
+
+	buf = Ethernet_GetTXPktInfo(&dev_data->handle);
+	if (buf == NULL) {
+		LOG_ERR("TX ring full");
+		ret = -EAGAIN;
+		goto out;
 	}
 
-	rmii_buf = Ethernet_GetTXPktInfo(dev_data->eth_ameba_init);
-	LOG_DBG("rmii_buf = %x, tx temp =%x\n", (u32)rmii_buf, (u32)dev_data->txb);
-
-	if (rmii_buf == NULL) {
-		LOG_ERR("TX buffer not available!\n");
-		k_mutex_unlock(&dev_data->tx_mutex);
-		return -EAGAIN;
+	if (net_pkt_read(pkt, buf, len) != 0) {
+		ret = -EIO;
+		goto out;
 	}
 
-	/* check length*/
-	if (len > dev_data->eth_ameba_init->ETH_TxBufSize) {
-		LOG_ERR("TX data length exceeds TX buffer size!\n");
-		k_mutex_unlock(&dev_data->tx_mutex);
-		return -EINVAL;
-	}
+	meta.pkt_len = len;
+	Ethernet_UpdateTXDESCAndSend(&dev_data->handle, &meta);
 
-	/* copy data to buffer */
-	memcpy(rmii_buf, dev_data->txb, len);
-
-	Ethernet_UpdateTXDESCAndSend(dev_data->eth_ameba_init, len);
-
+out:
 	k_mutex_unlock(&dev_data->tx_mutex);
 
-	return 0;
+	return ret;
 }
 
-static struct net_pkt *eth_ameba_rx(struct eth_ameba_dev_data *const dev_data,
-				    uint32_t *frames_remaining)
+/* Give the frame at the head of the ring to the stack. Returns false when the ring is empty. */
+static bool eth_ameba_rx_one(struct eth_ameba_dev_data *dev_data)
 {
-	ARG_UNUSED(frames_remaining);
-	struct net_pkt *pkt = NULL;
-	uint32_t receive_len = 0;
-	uint32_t cache_line_mask = sys_cache_data_line_size_get() - 1;
-	uint8_t *buf = Ethernet_GetRXPktInfo(dev_data->eth_ameba_init, &receive_len);
+	ETH_PktMetaDef meta = {0};
+	struct net_pkt *pkt;
+	uint8_t *buf = Ethernet_GetRXPktInfo(&dev_data->handle, &meta);
 
-	memcpy(dev_data->rxb, buf, receive_len);
-	/*Write data to mem*/
-	sys_cache_data_flush_range((void *)((u32)dev_data->rxb & cache_line_mask),
-				   (u32)receive_len);
-
-	if (receive_len == 0) {
-		/* Nothing to receive */
-		return NULL;
+	if (buf == NULL || meta.pkt_len == 0) {
+		return false;
 	}
 
-	pkt = net_pkt_rx_alloc_with_buffer(dev_data->iface, receive_len, AF_UNSPEC, 0, K_MSEC(100));
-	if (pkt == NULL) {
+	/* The MAC puts 2 bytes ahead of the frame. Nothing is left without them */
+	if (meta.pkt_len > 2 && !meta.csum_ip && !meta.csum_l4 && !meta.rx_crc_err) {
+		pkt = net_pkt_rx_alloc_with_buffer(dev_data->iface, meta.pkt_len - 2, AF_UNSPEC, 0,
+						   K_MSEC(100));
+		if (pkt == NULL) {
+			eth_stats_update_errors_rx(dev_data->iface);
+			LOG_ERR("Could not allocate rx buffer");
+		} else if (net_pkt_write(pkt, buf + 2, meta.pkt_len - 2) != 0) {
+			eth_stats_update_errors_rx(dev_data->iface);
+			net_pkt_unref(pkt);
+		} else if (net_recv_data(dev_data->iface, pkt) < 0) {
+			net_pkt_unref(pkt);
+		}
+	} else if (meta.pkt_len > 2) {
 		eth_stats_update_errors_rx(dev_data->iface);
-		LOG_ERR("Could not allocate rx buffer");
-		return NULL;
 	}
 
-	if (net_pkt_write(pkt, dev_data->rxb, receive_len) != 0) {
-		LOG_ERR("Unable to write frame into the pkt");
-		eth_stats_update_errors_rx(dev_data->iface);
-		net_pkt_unref(pkt);
-		return NULL;
-	}
+	/* Return the descriptors of the frame to the DMA, this advances the ring */
+	Ethernet_ReleaseRXDesc(&dev_data->handle, dev_data->handle.ETH_RxSegmentCount);
 
-	return pkt;
+	return true;
 }
-FUNC_NORETURN static void eth_ameba_rx_thread(void *arg1, void *arg2, void *arg3)
+
+/* The PHY driver polls the link with a timer and calls this when it changes */
+static void eth_ameba_phy_link_changed(const struct device *phy_dev, struct phy_link_state *state,
+				       void *user_data)
+{
+	const struct device *dev = user_data;
+	struct eth_ameba_dev_data *dev_data = dev->data;
+
+	ARG_UNUSED(phy_dev);
+
+	if (state->is_up) {
+		LOG_INF("Link up");
+		net_eth_carrier_on(dev_data->iface);
+	} else {
+		LOG_INF("Link down");
+		net_eth_carrier_off(dev_data->iface);
+	}
+}
+
+static void eth_ameba_rx_thread(void *arg1, void *arg2, void *arg3)
 {
 	const struct device *dev = arg1;
-	struct eth_ameba_dev_data *const dev_data = dev->data;
+	struct eth_ameba_dev_data *dev_data = dev->data;
 
 	ARG_UNUSED(arg2);
 	ARG_UNUSED(arg3);
@@ -198,343 +195,115 @@ FUNC_NORETURN static void eth_ameba_rx_thread(void *arg1, void *arg2, void *arg3
 	while (true) {
 		k_sem_take(&dev_data->rx_sem, K_FOREVER);
 
-		uint32_t frames_remaining = 0;
-
-		do {
-			struct net_pkt *pkt = eth_ameba_rx(dev_data, &frames_remaining);
-			if (pkt == NULL) {
-				break;
-			}
-
-			if (net_recv_data(dev_data->iface, pkt) < 0) {
-				/* Upper layers are not ready to receive packets */
-				net_pkt_unref(pkt);
-			} else {
-				Ethernet_UpdateRXDESC(dev_data->eth_ameba_init);
-			}
-		} while (frames_remaining > 0);
+		while (eth_ameba_rx_one(dev_data)) {
+		}
 	}
 }
 
-static void eth_ameba_isr(void *arg)
+static void eth_ameba_isr(const struct device *dev)
 {
-	const struct device *dev = arg;
-	struct eth_ameba_dev_data *const dev_data = dev->data;
+	struct eth_ameba_dev_data *dev_data = dev->data;
+	/* Read the status once and clear every bit read, also the ones not acted on below */
+	uint16_t status = Ethernet_GetPendingINT();
 
-	uint32_t intr_status = Ethernet_GetINT();
+	Ethernet_ClearINT(status);
 
-	LOG_DBG("int_status = %x\n", intr_status);
-	if ((intr_status & BIT_ISR_ROK) && (intr_status & BIT_IMR_ROK)) {
-		Ethernet_ClearINT(BIT_ISR_ROK);
+	/* RX done, or the RX ring ran dry: both mean the ring has to be drained and recycled */
+	if (status & (BIT_ISR_ROK | BIT_ISR_RDU1)) {
 		k_sem_give(&dev_data->rx_sem);
 	}
-
-	if ((intr_status & BIT_ISR_RER_OVF) && (intr_status & BIT_IMR_RER_OVF)) {
-		Ethernet_ClearINT(BIT_ISR_RER_OVF);
-	}
-
-	if ((intr_status & BIT_ISR_TOK_TI) && (intr_status & BIT_IMR_TOK_TI)) {
-		Ethernet_ClearINT(BIT_ISR_TOK_TI);
-	}
-
-	if ((intr_status & BIT_ISR_LINKCHG) && (intr_status & BIT_IMR_LINKCHG)) {
-		Ethernet_ClearINT(BIT_ISR_LINKCHG);
-	}
 }
 
-#if ETH_TODO
-#if DT_INST_NODE_HAS_PROP(0, ref_clk_output_gpios)
-static int emac_config_apll_clock(void)
+static void eth_ameba_init_mac_addr(struct eth_ameba_dev_data *dev_data)
 {
-	uint32_t expt_freq = MHZ(50);
-	uint32_t real_freq = 0;
-	esp_err_t ret = periph_rtc_apll_freq_set(expt_freq, &real_freq);
+	static const uint8_t blank[NET_ETH_ADDR_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+	static const uint8_t zero[NET_ETH_ADDR_LEN] = {0};
+	uint8_t *mac = dev_data->mac_addr;
 
-	if (ret == RTK_ERR_INVALID_ARG) {
-		LOG_ERR("Set APLL clock coefficients failed");
-		return -EIO;
-	}
+	/* Start from all 0xFF so that a failed read counts as a blank OTP */
+	memset(mac, 0xFF, NET_ETH_ADDR_LEN);
+	OTP_LogicalRead(mac, EFUSE_ETH_MAC_ADDR, NET_ETH_ADDR_LEN);
 
-	if (ret == RTK_ERR_INVALID_STATE) {
-		LOG_INF("APLL is occupied already, it is working at %d Hz", real_freq);
-	}
-
-	/* If the difference of real APLL frequency
-	 * is not within 50 ppm, i.e. 2500 Hz,
-	 * the APLL is unavailable
-	 */
-	if (abs((int)real_freq - (int)expt_freq) > 2500) {
-		LOG_ERR("The APLL is working at an unusable frequency");
-		return -EIO;
-	}
-
-	return 0;
-}
-#endif /* DT_INST_NODE_HAS_PROP(0, ref_clk_output_gpios) */
-#endif /* ETH_TODO */
-
-static void phy_link_state_changed(const struct device *phy_dev, struct phy_link_state *state,
-				   void *user_data)
-{
-	const struct device *dev = (const struct device *)user_data;
-	const struct eth_ameba_dev_config *dev_cfg = dev->config;
-	struct eth_ameba_dev_data *const dev_data = dev->data;
-	ETHERNET_TypeDef *eth_ameba_dev = dev_cfg->base;
-	ARG_UNUSED(phy_dev);
-
-	/* Check if auto-negotiation is complete */
-	if (!GET_NWCOMPLETE(eth_ameba_dev->ETH_MSR)) {
-		LOG_ERR("Auto-Negotiation Fail\n");
-		return;
-	}
-	/* Turn on/off ca */
-	if (state->is_up) {
-		LOG_DBG("Phy Link is up\n");
-		net_eth_carrier_on(dev_data->iface);
-	} else {
-		LOG_DBG("Phy Link is down\n");
-		net_eth_carrier_off(dev_data->iface);
+	if (memcmp(mac, blank, NET_ETH_ADDR_LEN) == 0 || memcmp(mac, zero, NET_ETH_ADDR_LEN) == 0) {
+		gen_random_mac(mac, ETH_AMEBA_DEFAULT_OUI);
 	}
 }
 
-int eth_ameba_initialize(const struct device *dev)
+static int eth_ameba_initialize(const struct device *dev)
 {
 	const struct eth_ameba_dev_config *dev_cfg = dev->config;
-	struct eth_ameba_dev_data *const dev_data = dev->data;
-	ETHERNET_TypeDef *eth_ameba_dev = dev_cfg->base;
-	uint32_t rand_num;
-	uint16_t tmp;
-	uint8_t mac[6] = {0};
+	struct eth_ameba_dev_data *dev_data = dev->data;
+	ETH_InitTypeDef *handle = &dev_data->handle;
 	int res;
 
 	k_mutex_init(&dev_data->tx_mutex);
 	k_sem_init(&dev_data->rx_sem, 0, 1);
-	const struct device *clock_dev = dev_cfg->clock_dev;
 
-	clock_control_subsys_t clock_subsys = (clock_control_subsys_t)dev_cfg->clock_subsys;
-
-	/* clock is shared, so do not bail out if already enabled */
-	res = clock_control_on(clock_dev, clock_subsys);
+	/* The clock is shared, so do not bail out if it is on already */
+	res = clock_control_on(dev_cfg->clock_dev, dev_cfg->clock_subsys);
 	if (res < 0 && res != -EALREADY) {
-		goto err;
+		return res;
 	}
 
-	/* configure pinmux */
 	res = pinctrl_apply_state(dev_cfg->pcfg, PINCTRL_STATE_DEFAULT);
 	if (res < 0) {
 		LOG_ERR("Could not configure ethernet pins");
 		return res;
 	}
 
-	/* Initialize struct*/
-	Ethernet_StructInit(dev_data->eth_ameba_init);
-
-	/* Register mac event callback*/
-	dev_data->eth_ameba_init->callback = NULL;
-
-	Ethernet_AutoPolling(DISABLE);
-	/*50ms*/
-	k_busy_wait(50000);
-
-	/* Reset MAC */
-	eth_ameba_dev->ETH_CR |= BIT_RST;
-	do {
-	} while (eth_ameba_dev->ETH_CR & BIT_RST);
-
-	/* reset phy */
-	LOG_DBG("phy addr = %x\n", eth_ameba_phy_addr);
-
-	PHY_SoftWareReset(eth_ameba_phy_addr);
-
-	k_busy_wait(200000);
-
-	PHY_SetRefclkDir(eth_ameba_phy_addr, dev_data->eth_ameba_init->ETH_RefClkDirec);
-
-	Ethernet_ReadPhyReg(eth_ameba_phy_addr, FEPHY_REG_ADDR_0, &tmp);
-	LOG_DBG("page0 reg0=0x%x\n", tmp);
-
-	Ethernet_ReadPhyReg(eth_ameba_phy_addr, FEPHY_REG_ADDR_1, &tmp);
-	LOG_DBG("page0 reg1=0x%x\n", tmp);
-
-	Ethernet_ReadPhyReg(eth_ameba_phy_addr, FEPHY_REG_ADDR_2, &tmp);
-	LOG_DBG("page0 reg2=0x%x\n", tmp);
-
-	Ethernet_ReadPhyReg(eth_ameba_phy_addr, FEPHY_REG_ADDR_3, &tmp);
-	LOG_DBG("page0 reg3=0x%x\n", tmp);
-
-	/* descriptor */
-	memset(dev_data->dma->eth_ameba_rx_descriptors, 0,
-	       CONFIG_ETH_RX_DES_NUM * sizeof(ETH_RxDescTypeDef));
-	memset(dev_data->dma->eth_ameba_rx_descriptors, 0,
-	       CONFIG_ETH_TX_DES_NUM * sizeof(ETH_TxDescTypeDef));
-	memset(dev_data->dma->tx_buf, 0, CONFIG_ETH_RX_DES_NUM * NET_ETH_MAX_FRAME_SIZE);
-	memset(dev_data->dma->rx_buf, 0, CONFIG_ETH_TX_DES_NUM * NET_ETH_MAX_FRAME_SIZE);
-
-	PHY_RestartAutoNego(eth_ameba_phy_addr);
-
-	/* Tx settings */
-	eth_ameba_dev->ETH_MSR |= BIT_REG_RMII2MII_EN;
-	Ethernet_SetRefclkDirec(dev_data->eth_ameba_init->ETH_RefClkDirec);
-
-	eth_ameba_dev->ETH_MSR |= BIT_TXFCE;
-	eth_ameba_dev->ETH_MSR |= BIT_RXFCE;
-	eth_ameba_dev->ETH_MSR |= REFCLK_PHASE(dev_data->eth_ameba_init->ETH_RefClkPhase);
-
-	eth_ameba_dev->ETH_TCR &= ~MASK_IFG2_0;
-	eth_ameba_dev->ETH_TCR |= IFG2_0(eth_ifg_time_3);
-
-	eth_ameba_dev->ETH_TCR &= ~MASK_LBK;
-	eth_ameba_dev->ETH_TCR |= LBK(eth_normal_op);
-
-	/*set mac addr randomly*/
-	rand_num = sys_rand32_get();
-
-	mac[0] = (rand_num & 0xFE) | 0x02;
-	for (int i = 1; i < 6; ++i) {
-		mac[i] = sys_rand32_get() & 0xFF;
-	}
-	memcpy(dev_data->mac_addr, mac, NET_ETH_ADDR_LEN);
-
-	Ethernet_SetMacAddr(dev_data->mac_addr);
-	/* Accept error/runt/broadcast/multicast packets, etc.*/
-	eth_ameba_dev->ETH_RCR = BIT_AAP | BIT_APM | BIT_AM | BIT_AB | BIT_AR | BIT_AER;
-
-	/* RMII->ETH_CR |= BIT_RXJUMBO; Support jumbo packet*/
-	eth_ameba_dev->ETH_ETHRNTRXCPU_DES_NUM1 =
-		RX_PSE_DES_THRES_OFF_1_7_0(dev_data->eth_ameba_init->ETH_RxDescNum - 1) |
-		RX_PSE_DES_THRES_ON_1_7_0(0x0) |
-		ETHRNTRXCPU_DES_NUM_1_7_0(dev_data->eth_ameba_init->ETH_RxDescNum);
-
-	/* I/O command-descriptor format: format = 011, support 1GB addressing */
-	eth_ameba_dev->ETH_IO_CMD1 = DSC_FORMAT_EXTRA(0x3) | BIT_EN_4GB;
-	/* short desc. format = 1, Tx & Rx FIFO threshold = 256 bytes */
-	eth_ameba_dev->ETH_ETHER_IO_CMD = RXFTH(dev_data->eth_ameba_init->ETH_RxThreshold) |
-					  TSH(dev_data->eth_ameba_init->ETH_TxThreshold) |
-					  BIT_SHORTDESFORMAT;
-	/* Set Rx/Tx buffer size */
-	dev_data->eth_ameba_init->ETH_RxBufSize = NET_ETH_MAX_FRAME_SIZE;
-	dev_data->eth_ameba_init->ETH_TxBufSize = NET_ETH_MAX_FRAME_SIZE;
-
-	dev_data->eth_ameba_init->ETH_TxDescNum = CONFIG_ETH_TX_DES_NUM;
-	dev_data->eth_ameba_init->ETH_RxDescNum = CONFIG_ETH_RX_DES_NUM;
-	dev_data->eth_ameba_init->ETH_TxDesc =
-		(ETH_TxDescTypeDef *)dev_data->dma->eth_ameba_tx_descriptors;
-	dev_data->eth_ameba_init->ETH_RxDesc =
-		(ETH_RxDescTypeDef *)dev_data->dma->eth_ameba_rx_descriptors;
-	for (int i = 0; i < CONFIG_ETH_RX_DES_NUM; i++) {
-		if (i == (CONFIG_ETH_RX_DES_NUM - 1)) {
-			dev_data->eth_ameba_init->ETH_RxDesc[i].dw1 =
-				BIT31 | BIT30 | NET_ETH_MAX_FRAME_SIZE;
-		} else {
-			dev_data->eth_ameba_init->ETH_RxDesc[i].dw1 =
-				BIT31 | NET_ETH_MAX_FRAME_SIZE;
-		}
-		dev_data->eth_ameba_init->ETH_RxDesc[i].addr = (u32)dev_data->dma->rx_buf[i];
-		dev_data->eth_ameba_init->ETH_RxDesc[i].dw2 = 0;
-		dev_data->eth_ameba_init->ETH_RxDesc[i].dw3 = 0;
-	}
-	for (int i = 0; i < CONFIG_ETH_TX_DES_NUM; i++) {
-		dev_data->eth_ameba_init->ETH_TxDesc[i].dw1 =
-			FEMAC_TX_DSC_BIT_IPCS | FEMAC_TX_DSC_BIT_L4CS;
-		dev_data->eth_ameba_init->ETH_TxDesc[i].addr = (u32)dev_data->dma->tx_buf[i];
-		dev_data->eth_ameba_init->ETH_TxDesc[i].dw2 = 0;
-		dev_data->eth_ameba_init->ETH_TxDesc[i].dw3 = 0;
-		dev_data->eth_ameba_init->ETH_TxDesc[i].dw4 = 0;
+	if (!device_is_ready(dev_cfg->mdio_dev)) {
+		LOG_ERR("MDIO bus is not ready");
+		return -ENODEV;
 	}
 
-	eth_ameba_dev->ETH_TXFDP1 = (u32)dev_data->dma->eth_ameba_tx_descriptors;
-	eth_ameba_dev->ETH_RX_FDP1 = (u32)dev_data->dma->eth_ameba_rx_descriptors;
-	LOG_DBG("TXFDP1 = %x, tx desc = %x\n", eth_ameba_dev->ETH_TXFDP1,
-		(u32)dev_data->dma->eth_ameba_tx_descriptors);
+	dev_data->phy.bus = &eth_ameba_mdio_ops;
+	dev_data->phy.addr = ETH_AMEBA_PHY_ADDR;
+	dev_data->phy.ops = &phy_rtl8201f_ops;
 
-	eth_ameba_dev->ETH_RX_RINGSIZE1 |= RXRINGSIZE_1_LOW(CONFIG_ETH_RX_DES_NUM - 1);
-	/* enable Tx & Rx */
-	eth_ameba_dev->ETH_ETHER_IO_CMD |= BIT_TE | BIT_RE;
+	Ethernet_StructInit(handle, &dev_data->phy);
 
-	/* isr & imr */
-	eth_ameba_dev->ETH_ISR_AND_IMR = dev_data->eth_ameba_init->ETH_IntMaskAndStatus;
+	/* The stack parses the VLAN tag itself, the driver hands it the frame as received */
+	handle->VlanConfig.Bits.RxStrip = ETH_VLAN_STRIP_DISABLE;
 
-	/* enable auto-polling */
-	Ethernet_AutoPolling(ENABLE);
+#if defined(CONFIG_ETH_AMEBA_PHY_CLK_PHY_XTAL) || defined(CONFIG_ETH_AMEBA_PHY_CLK_EXT_50M)
+	/* Only one side may drive REF_CLK: the PHY does. The MDIO driver sets the clocks up */
+	handle->MacConfig.Bits.RefClkDir = ETH_REFCLK_IN;
+#endif
 
-	/*Enable irq*/
+	memset(tx_descriptors, 0, sizeof(tx_descriptors));
+	memset(rx_descriptors, 0, sizeof(rx_descriptors));
+
+	handle->ETH_TxDescNum = CONFIG_ETH_AMEBA_DESC_NUM;
+	handle->ETH_RxDescNum = CONFIG_ETH_AMEBA_DESC_NUM;
+	handle->ETH_TxDesc = (ETH_TxDescTypeDef *)tx_descriptors;
+	handle->ETH_RxDesc = (ETH_RxDescTypeDef *)rx_descriptors;
+	handle->ETH_TxPktBuf = (uint8_t *)tx_pkt_buf;
+	handle->ETH_RxPktBuf = (uint8_t *)rx_pkt_buf;
+
+	eth_ameba_init_mac_addr(dev_data);
+	memcpy(handle->ETH_MacAddr, dev_data->mac_addr, NET_ETH_ADDR_LEN);
+
+	res = Ethernet_Init(handle);
+	if (res != RTK_SUCCESS) {
+		LOG_ERR("Ethernet_Init failed: %d", res);
+		return -EIO;
+	}
+
 	dev_cfg->config_irq();
 
-	k_tid_t tid = k_thread_create(&dev_data->rx_thread, dev_data->rx_thread_stack,
-				      K_KERNEL_STACK_SIZEOF(dev_data->rx_thread_stack),
-				      eth_ameba_rx_thread, (void *)dev, NULL, NULL,
-				      CONFIG_ETH_AMEBA_RX_THREAD_PRIORITY, K_ESSENTIAL, K_NO_WAIT);
-	if (IS_ENABLED(CONFIG_THREAD_NAME)) {
-		k_thread_name_set(tid, "ameba_eth");
-	}
+	k_thread_create(&dev_data->rx_thread, dev_data->rx_thread_stack,
+			K_KERNEL_STACK_SIZEOF(dev_data->rx_thread_stack), eth_ameba_rx_thread,
+			(void *)dev, NULL, NULL, K_PRIO_COOP(CONFIG_ETH_AMEBA_RX_THREAD_PRIORITY),
+			0, K_NO_WAIT);
+	k_thread_name_set(&dev_data->rx_thread, "ameba_eth");
 
-	/*Enable Rx ring*/
-	eth_ameba_dev->ETH_IO_CMD1 |= BIT_RXRING1;
-
-#if ETH_TODO
-	/* Configure phy for Media-Independent Interface (MII) or
-	 * Reduced Media-Independent Interface (RMII) mode
-	 */
-	const char *phy_connection_type = DT_INST_PROP_OR(0, phy_connection_type, "rmii");
-
-	if (strcmp(phy_connection_type, "rmii") == 0) {
-		emac_hal_iomux_init_rmii();
-#if DT_INST_NODE_HAS_PROP(0, ref_clk_output_gpios)
-		BUILD_ASSERT(DT_INST_GPIO_PIN(0, ref_clk_output_gpios) == 16 ||
-				     DT_INST_GPIO_PIN(0, ref_clk_output_gpios) == 17,
-			     "Only GPIOxx are allowed as a GPIO REF_CLK source!");
-		int ref_clk_gpio = DT_INST_GPIO_PIN(0, ref_clk_output_gpios);
-
-		emac_hal_iomux_rmii_clk_output(ref_clk_gpio);
-		emac_ll_clock_enable_rmii_output(dev_data->hal.ext_regs);
-		periph_rtc_apll_acquire();
-		res = emac_config_apll_clock();
-		if (res != 0) {
-			goto err;
-		}
-		rtc_clk_apll_enable(true);
-#else
-		emac_hal_iomux_rmii_clk_input();
-		emac_ll_clock_enable_rmii_input(dev_data->hal.ext_regs);
-#endif
-	} else if (strcmp(phy_connection_type, "mii") == 0) {
-		emac_hal_iomux_init_mii();
-		emac_ll_clock_enable_mii(dev_data->hal.ext_regs);
-	} else {
-		res = -EINVAL;
-		goto err;
-	}
-
-	/* Reset mac registers and wait until ready */
-	emac_ll_reset(dev_data->hal.dma_regs);
-	bool reset_success = false;
-
-	for (uint32_t t_ms = 0; t_ms < MAC_RESET_TIMEOUT_MS; t_ms += 10) {
-		/* Busy wait rather than sleep in case kernel is not yet initialized */
-		k_busy_wait(10 * 1000);
-		if (emac_ll_is_reset_done(dev_data->hal.dma_regs)) {
-			reset_success = true;
-			break;
-		}
-	}
-	if (!reset_success) {
-		res = -ETIMEDOUT;
-		goto err;
-	}
-#endif
-err:
-	return res;
-}
-
-static const struct device *eth_ameba_phy_get(const struct device *dev)
-{
-	ARG_UNUSED(dev);
-	return eth_ameba_phy_dev;
+	return 0;
 }
 
 static void eth_ameba_iface_init(struct net_if *iface)
 {
 	const struct device *dev = net_if_get_device(iface);
+	const struct eth_ameba_dev_config *dev_cfg = dev->config;
 	struct eth_ameba_dev_data *dev_data = dev->data;
 
 	dev_data->iface = iface;
@@ -544,14 +313,22 @@ static void eth_ameba_iface_init(struct net_if *iface)
 
 	ethernet_init(iface);
 
-	/* Do not start the interface until PHY link is up */
+	/* Do not start the interface until the link is up */
 	net_if_carrier_off(iface);
 
-	if (device_is_ready(eth_ameba_phy_dev)) {
-		phy_link_callback_set(eth_ameba_phy_dev, phy_link_state_changed, (void *)dev);
+	/* This also reports the current state of the link */
+	if (device_is_ready(dev_cfg->phy_dev)) {
+		phy_link_callback_set(dev_cfg->phy_dev, eth_ameba_phy_link_changed, (void *)dev);
 	} else {
-		LOG_ERR("PHY device not ready");
+		LOG_ERR("PHY device is not ready");
 	}
+}
+
+static const struct device *eth_ameba_phy_get(const struct device *dev)
+{
+	const struct eth_ameba_dev_config *dev_cfg = dev->config;
+
+	return dev_cfg->phy_dev;
 }
 
 static const struct ethernet_api eth_ameba_api = {
@@ -565,35 +342,25 @@ static const struct ethernet_api eth_ameba_api = {
 #define ETH_AMEBA_ETH_IRQ_INST(inst)                                                               \
 	static void config_eth_ameba_eth_##inst##_irq(void)                                        \
 	{                                                                                          \
-		IRQ_CONNECT(DT_INST_IRQ(inst, irq), DT_INST_IRQ(inst, priority), eth_ameba_isr,    \
+		IRQ_CONNECT(DT_INST_IRQN(inst), DT_INST_IRQ(inst, priority), eth_ameba_isr,        \
 			    DEVICE_DT_INST_GET(inst), 0);                                          \
-		irq_enable(DT_INST_IRQ(inst, irq));                                                \
+		irq_enable(DT_INST_IRQN(inst));                                                    \
 	}
 
 #define ETH_AMEBA_ETH_INIT(inst)                                                                   \
-                                                                                                   \
 	PINCTRL_DT_INST_DEFINE(inst);                                                              \
 	ETH_AMEBA_ETH_IRQ_INST(inst)                                                               \
                                                                                                    \
 	static const struct eth_ameba_dev_config eth_ameba_cfg_##inst = {                          \
-		.base = (ETHERNET_TypeDef *)DT_REG_ADDR(DT_INST_PARENT(inst)),                     \
 		.clock_dev = DEVICE_DT_GET(DT_CLOCKS_CTLR(DT_INST_PARENT(inst))),                  \
-		.clock_subsys =                                                                    \
-			(clock_control_subsys_t *)DT_CLOCKS_CELL(DT_INST_PARENT(inst), idx),       \
+		.clock_subsys = (clock_control_subsys_t)DT_CLOCKS_CELL(DT_INST_PARENT(inst), idx), \
 		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(inst),                                      \
+		.mdio_dev = DEVICE_DT_GET(ETH_AMEBA_MDIO_NODE),                                    \
+		.phy_dev = DEVICE_DT_GET(ETH_AMEBA_PHY_NODE),                                      \
 		.config_irq = config_eth_ameba_eth_##inst##_irq,                                   \
 	};                                                                                         \
                                                                                                    \
-	static struct eth_ameba_dma_data eth_ameba_dma_data_##inst = {                             \
-		.eth_ameba_tx_descriptors = (ETH_TxDescTypeDef *)tx_descriptors,                   \
-		.eth_ameba_rx_descriptors = (ETH_RxDescTypeDef *)rx_descriptors,                   \
-	};                                                                                         \
-	static ETH_InitTypeDef eth_init_struct_##inst = {0};                                       \
-                                                                                                   \
-	static struct eth_ameba_dev_data eth_ameba_dev_##inst = {                                  \
-		.eth_ameba_init = &eth_init_struct_##inst,                                         \
-		.dma = &eth_ameba_dma_data_##inst,                                                 \
-	};                                                                                         \
+	static struct eth_ameba_dev_data eth_ameba_dev_##inst;                                     \
                                                                                                    \
 	ETH_NET_DEVICE_DT_INST_DEFINE(inst, eth_ameba_initialize, NULL, &eth_ameba_dev_##inst,     \
 				      &eth_ameba_cfg_##inst, CONFIG_ETH_INIT_PRIORITY,             \

@@ -1,7 +1,16 @@
 # Copyright (c) 2025 Realtek Semiconductor Corp.
 # SPDX-License-Identifier: Apache-2.0
 
-description: AMEBA MDIO Controller
+description: |
+  AMEBA MDIO Controller.
+
+  It also sets up the clocks that the MDIO engine and the PHY on the bus need. Where the
+  reference clock comes from is chosen with CONFIG_ETH_AMEBA_PHY_CLK. The EXTCLK pin is not part
+  of the RMII pinmux, so no pinctrl group holds it. The SoC outputs a clock to the PHY on it, or an
+  external clock comes in on it, the driver sets its function.
+
+  Example:
+    ext-clk-pin = <AMEBA_PORT_PIN('A', 12)>;
 
 compatible: "realtek,ameba-mdio"
 
@@ -21,3 +30,10 @@ properties:
 
   pinctrl-names:
     required: true
+
+  ext-clk-pin:
+    type: int
+    description: |
+      EXTCLK pin, encoded as AMEBA_PORT_PIN(port, line). It outputs the clock to the PHY when the
+      SoC outputs 50 MHz or 25 MHz, and it takes the clock in when an external 50 MHz is used.
+      Required for these cases, not used when the PHY has its own crystal.
