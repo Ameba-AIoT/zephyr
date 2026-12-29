@@ -4,22 +4,38 @@
 config SOC_AMEBA_HAS_SECTION_RENAME
 	bool
 	help
-	  Selected by a SoC series whose linker script collects the renamed
-	  sections into .ramfunc (common/ram_function_section.ld).
+	  Selected by a SoC series that supports AMEBA_SECTION_RENAME.
 
 config AMEBA_SECTION_RENAME
 	bool "Place selected functions in SRAM by renaming their sections"
-	default y if WIFI_AMEBA
+	default y if WIFI_AMEBA || ETH_AMEBA
 	depends on SOC_AMEBA_HAS_SECTION_RENAME
 	depends on XIP && ARCH_HAS_RAMFUNC_SUPPORT
 	# With LTO the objects hold no machine code yet, so nothing is renamed.
 	depends on !LTO
 	help
-	  Before linking, rename the section of each function listed in
-	  soc/realtek/ameba/common/section_placement.json5 so that it is placed
-	  in .ramfunc and run from SRAM. No source change and no extra MPU region.
+	  Before linking, rename the section of each listed function so that it is
+	  placed in .ramfunc and run from SRAM. The lists are in
+	  soc/realtek/ameba/common/section_placement/, one file per group. No source
+	  change and no extra MPU region.
 
 if AMEBA_SECTION_RENAME
+
+config AMEBA_SRAM_OPT_WIFI
+	bool "Run the Wi-Fi data path from SRAM"
+	default y
+	depends on WIFI_AMEBA
+	help
+	  Place the kernel, network stack and Wi-Fi lists. Turn off to save SRAM
+	  at the cost of throughput.
+
+config AMEBA_SRAM_OPT_ETH
+	bool "Run the Ethernet data path from SRAM"
+	default y
+	depends on ETH_AMEBA
+	help
+	  Place the kernel, network stack and Ethernet lists. Turn off to save SRAM
+	  at the cost of throughput.
 
 config AMEBA_SECTION_RENAME_STRICT
 	bool "Fail the build if a listed function is not found"

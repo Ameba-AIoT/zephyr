@@ -1,0 +1,151 @@
+// Copyright (c) 2026 Realtek Semiconductor Corp.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Network stack, shared by Wi-Fi and Ethernet.
+// Functions go to .ramfunc.<file name>, which runs from SRAM.
+[
+  // subsys/net/ip/net_core.c, net_tc.c, net_if.c
+  { func: "net_recv_data" },
+  { func: "net_queue_rx" },
+  { func: "net_process_rx_packet" },
+  { func: "net_tc_submit_to_rx_queue" },
+  { func: "net_rx_priority2tc" },
+  { func: "tc_rx_handler" },
+  { func: "net_if_recv_data" },
+  // subsys/net/l2/ethernet/ethernet.c
+  { func: "ethernet_recv" },
+  { func: "ethernet_ip_recv" },
+  // subsys/net/ip/ipv4.c, connection.c
+  { func: "net_ipv4_input" },
+  { func: "net_conn_input" },
+  // subsys/net/ip/tcp.c
+  { func: "net_tcp_input" },
+  { func: "tcp_recv" },  // tcp_in 已内联进来
+  { func: "th_get" },
+  { func: "tcp_data_len" },
+  { func: "tcp_data_get" },
+  { func: "tcp_compute_new_length" },
+  { func: "tcp_endpoint_cmp" },
+  { func: "tcp_pkt_pull" },
+  { func: "tcp_update_recv_wnd" },
+  { func: "tcp_short_window" },
+  { func: "net_tcp_update_recv_wnd" },
+  // subsys/net/ip/net_context.c
+  { func: "net_context_packet_received" },
+  { func: "net_context_update_recv_wnd" },
+  // subsys/net/ip/net_pkt.c
+  { func: "net_pkt_rx_alloc_with_buffer" },
+  // subsys/net/lib/sockets/sockets_inet.c, sockets.c
+  { func: "zsock_received_cb" },
+  { func: "zsock_wait_data" },
+  { func: "zsock_recv_stream" },
+  { func: "zsock_recv_stream_immediate" },
+  { func: "zsock_recvfrom_ctx" },
+  { func: "sock_recvfrom_vmeth" },
+  { func: "z_impl_zsock_recvfrom" },
+  // subsys/net/lib/zperf/zperf_tcp_receiver.c
+  { func: "tcp_svc_handler" },
+  { func: "tcp_recv_data" },
+  // subsys/net/lib/sockets/sockets.c, sockets_inet.c
+  { func: "z_impl_zsock_sendto" },
+  { func: "zsock_sendto_ctx" },
+  { func: "zsock_sendmsg_ctx" },
+  { func: "sock_sendto_vmeth" },
+  { func: "sock_sendmsg_vmeth" },
+  { func: "send_check_and_wait" },
+  // subsys/net/ip/net_context.c, net_if.c
+  { func: "context_sendto" },
+  { func: "net_context_send" },
+  { func: "net_context_sendto" },
+  { func: "net_context_sendmsg" },
+  { func: "net_context_send_cb" },
+  // subsys/net/ip/tcp.c：发送队列、重传、拥塞控制
+  { func: "net_tcp_queue" },
+  { func: "net_tcp_send_data" },
+  { func: "tcp_pkt_append" },
+  { func: "tcp_pkt_peek" },
+  { func: "tcp_unsent_len" },
+  { func: "tcp_send_data" },
+  { func: "tcp_send_queued_data" },
+  { func: "tcp_resend_data" },
+  { func: "tcp_setup_retransmission" },
+  { func: "tcp_window_full" },
+  { func: "tcp_ca_pkts_acked" },
+  { func: "tcp_new_reno_pkts_acked" },
+  { func: "tcp_new_reno_dup_ack" },
+  // subsys/net/ip/tcp.c
+  { func: "tcp_out" },
+  { func: "tcp_out_ext" },
+  { func: "tcp_send" },
+  { func: "tcp_send_process" },
+  { func: "tcp_send_ack" },
+  // subsys/net/ip/ipv4.c, net_core.c, net_if.c
+  { func: "net_ipv4_create" },
+  { func: "net_ipv4_create_full" },
+  { func: "net_ipv4_finalize" },
+  { func: "net_try_send_data" },
+  { func: "net_if_try_send_data" },
+  { func: "net_if_try_queue_tx" },
+  { func: "net_if_tx" },
+  // subsys/net/l2/ethernet/ethernet.c, arp.c
+  { func: "ethernet_send" },
+  { func: "net_arp_prepare" },
+  // subsys/net/ip/net_pkt.c
+  { func: "net_pkt_alloc_with_buffer" },
+  { func: "net_pkt_alloc_buffer_raw" },
+  { func: "net_pkt_append_buffer" },
+  { func: "net_pkt_available_payload_buffer" },
+  { func: "net_pkt_copy" },
+  // subsys/net/lib/zperf/zperf_tcp_uploader.c
+  { func: "zperf_tcp_upload" },
+  { func: "tcp_upload" },
+  { func: "tcp_upload_async_work" },
+  // lib/net_buf/buf.c
+  { func: "net_buf_alloc_len" },
+  { func: "net_buf_alloc_fixed" },
+  { func: "fixed_data_alloc" },
+  { func: "fixed_data_unref" },
+  { func: "net_buf_unref" },
+  { func: "net_buf_frag_last" },
+  { func: "net_buf_frag_insert" },
+  { func: "net_buf_frag_add" },
+  // subsys/net/ip/net_pkt.c
+  { func: "pkt_alloc" },
+  { func: "pkt_alloc_with_buffer" },
+  { func: "pkt_alloc_buffer" },
+  { func: "pkt_estimate_headers_length" },
+  { func: "net_pkt_alloc_buffer" },
+  { func: "net_pkt_alloc_buffer_with_reserve" },
+  { func: "net_pkt_available_buffer" },
+  { func: "net_pkt_get_frag" },
+  { func: "net_pkt_ref" },
+  { func: "net_pkt_unref" },
+  { func: "net_pkt_frag_unref" },
+  { func: "net_pkt_cursor_init" },
+  { func: "pkt_cursor_jump" },
+  { func: "pkt_cursor_advance" },
+  { func: "pkt_cursor_update" },
+  { func: "net_pkt_cursor_operate" },
+  { func: "net_pkt_read" },
+  { func: "net_pkt_write" },
+  { func: "net_pkt_skip" },
+  { func: "net_pkt_pull" },
+  { func: "net_pkt_remaining_data" },
+  { func: "net_pkt_get_data" },
+  { func: "net_pkt_set_data" },
+  // subsys/net/ip/utils.c
+  { func: "calc_chksum" },
+  { func: "net_calc_chksum" },
+  { func: "net_calc_chksum_ipv4" },
+  // subsys/net/ip/tcp.c
+  { func: "tcp_conn_unref" },
+  // lib/os/zvfs: zvfs_poll.c, zvfs_fdtable.c；subsys/net/lib/sockets/sockets_service.c
+  { func: "z_impl_zvfs_poll" },
+  { func: "zvfs_poll_internal" },
+  { func: "zvfs_fdtable_call_ioctl" },
+  { func: "zvfs_get_fd_obj" },
+  { func: "zvfs_get_fd_obj_and_vtable" },
+  { func: "zvfs_get_obj_lock_and_cond" },
+  { func: "socket_service_thread" },
+  { func: "net_socket_service_callback" },
+]

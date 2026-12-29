@@ -438,21 +438,8 @@ static int dma_ameba_stop(const struct device *dev, uint32_t channel)
 	/* No callback may run while the channel is being stopped. */
 	GDMA_INTConfig(config->instance_id, channel, DMA_AMEBA_ISR_TYPES, DISABLE);
 
-	/*
-	 * A running channel does not stop at once. Abort suspends it and disables it as soon as
-	 * it is inactive, a channel that is not enabled is returned at once. Data a peripheral
-	 * did not take yet is lost.
-	 *
-	 * The INACTIVE bit is not reliable on Amebasmart, it can be raised and dropped again, or
-	 * never be raised for a channel that is not enabled. Abort would wait for it in vain, so
-	 * the channel is disabled at once there.
-	 */
-#if defined(CONFIG_SOC_SERIES_AMEBASMART)
-	GDMA_Cmd(config->instance_id, channel, DISABLE);
-	ret = 0;
-#else
+	/* Clearing CH_EN alone does not stop a running channel. Unsent peripheral data is lost. */
 	ret = GDMA_Abort(config->instance_id, channel) ? 0 : -ETIMEDOUT;
-#endif /* CONFIG_SOC_SERIES_AMEBASMART */
 
 	/* An interrupt raised right before the stop must not reach the next transfer. */
 	GDMA_ClearINT(config->instance_id, channel);
@@ -751,6 +738,7 @@ static DEVICE_API(dma, dma_ameba_api) = {
 		dma_ameba_isr_handler(dev, chan);                                                  \
 	}
 
+/* The lists need no __nocache, GDMA_SetLLP() cleans them */
 #define DMA_AMEBA_INIT(n)                                                                          \
 	BUILD_ASSERT(DT_INST_PROP(n, dma_channels) == DT_NUM_IRQS(DT_DRV_INST(n)),                 \
 		     "Nb of Channels and IRQ mismatch");                                           \
@@ -773,7 +761,7 @@ static DEVICE_API(dma, dma_ameba_api) = {
 	static struct dma_ameba_channel dma_ameba_##n##_channels[DT_INST_PROP(n, dma_channels)];   \
 	static struct GDMA_CH_LLI                                                                  \
 		lli_pool_##n[DT_INST_PROP(n, dma_channels) * CONFIG_DMA_AMEBA_LLI_POOL_SIZE]       \
-		__aligned(DT_INST_PROP(n, dma_buf_addr_alignment)) __nocache;                      \
+		__aligned(DT_INST_PROP(n, dma_buf_addr_alignment));                                \
 	static struct dma_ameba_data dma_data_##n = {                                              \
 		.channel_status = dma_ameba_##n##_channels,                                        \
 		.lli_pool = lli_pool_##n,                                                          \

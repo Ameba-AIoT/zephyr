@@ -53,10 +53,31 @@ config BT_LONG_WQ_STACK_SIZE
 
 endif # BOARD_RTL8730E_EVB
 
+# MCUboot image on KM4, limited to the ~96 KB ROM boot-copy window
 if MCUBOOT
 
 config FLASH_BASE_ADDRESS
 	hex
 	default $(dt_node_int_prop_hex,/$(ZEPHYR_USER),flash-base-phy)
 
+config ISR_STACK_SIZE
+	default 1024
+
+# Only one signing key is ever loaded
+config MBEDTLS_PSA_KEY_SLOT_COUNT
+	default 1
+
 endif # MCUBOOT
+
+# CA32 application booted by MCUboot
+if BOARD_RTL8730E_EVB_RTL8730E_MCUBOOT && !MCUBOOT
+
+# Also for builds without sysbuild, e.g. twister pre-filtering
+config BOOTLOADER_MCUBOOT
+	default y
+
+# Same as rtl8730e_evb_defconfig
+config SYS_CLOCK_TICKS_PER_SEC
+	default 1000
+
+endif # BOARD_RTL8730E_EVB_RTL8730E_MCUBOOT && !MCUBOOT

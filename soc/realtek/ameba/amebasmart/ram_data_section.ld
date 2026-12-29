@@ -4,6 +4,5 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-tst_dma0: &dma {
-	status = "okay";
-};
+/* Writable HAL ROM data: .ramfunc is mapped read-only. */
+*(*.sramdram.only.data)

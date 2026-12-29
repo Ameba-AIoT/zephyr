@@ -1,0 +1,36 @@
+// Copyright (c) 2026 Realtek Semiconductor Corp.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Wi-Fi driver, OS wrapper and inter-core IPC.
+// Functions go to .ramfunc.<file name>, which runs from SRAM.
+[
+  // drivers/wifi/ameba/ameba_wifi_drv.c
+  { func: "eth_rtk_rx" },
+  { func: "eth_rtk_rx_alloc" },
+  { func: "eth_rtk_rx_submit" },
+  { func: "ameba_wifi_send" },
+  // os_wrapper: os_wrapper_mutex.c, os_wrapper_semaphore.c, os_wrapper_critical.c, os_wrapper_time.c
+  { func: "rtos_mutex_take" },
+  { func: "rtos_mutex_give" },
+  { func: "rtos_sema_take" },
+  { func: "rtos_sema_give" },
+  { func: "rtos_critical_enter" },
+  { func: "rtos_critical_exit" },
+  { func: "critical_enter" },
+  { func: "critical_exit" },
+  { func: "rtos_get_critical_state" },
+  { func: "rtos_critical_is_in_interrupt" },
+  { func: "rtos_time_delay_ms" },
+  { func: "rtos_time_get_current_system_time_ms" },
+  // hal ameba: ameba_ipc_api.c, ameba_ipc_ram.c
+  { func: "ipc_send_message" },
+  { func: "ipc_get_message" },
+  { func: "IPC_TXHandler" },
+  { func: "IPC_wait_idle" },
+  { func: "IPC_INTHandler" },
+  { func: "IPC_INTUserHandler" },
+  { func: "IPC_GetDev" },
+  { func: "IPC_GetDevById" },
+  { func: "IPC_IERGet" },
+  { func: "IPC_INTClear" },
+]

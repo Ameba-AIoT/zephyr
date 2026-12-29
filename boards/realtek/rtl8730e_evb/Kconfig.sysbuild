@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Realtek Semiconductor Corp.
+# SPDX-License-Identifier: Apache-2.0
+
+# Add the MCUboot image when building for the mcuboot variant.
+choice BOOTLOADER
+	default BOOTLOADER_MCUBOOT if BOARD_RTL8730E_EVB_RTL8730E_MCUBOOT
+endchoice

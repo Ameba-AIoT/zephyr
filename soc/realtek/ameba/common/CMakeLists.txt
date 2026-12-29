@@ -8,6 +8,12 @@ zephyr_sources(ameba_irq.c)
 if(CONFIG_AMEBA_SECTION_RENAME)
   include(${CMAKE_CURRENT_LIST_DIR}/section_rename.cmake)
 endif()
+
+# MCUboot does not use the table, and KEEP would hold its entries and their callbacks in RAM.
+if(NOT CONFIG_MCUBOOT)
+  zephyr_linker_sources(RODATA ipc_table.ld)
+endif()
+
 if(CONFIG_CPU_CORTEX_M)
 zephyr_sources_ifdef(CONFIG_AMEBA_PSRAM ameba_psram.c)
 # reset_ameba_shell.c registers a `reboot uartburn` SHELL command; excluded for

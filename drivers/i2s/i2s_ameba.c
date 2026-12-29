@@ -161,7 +161,6 @@ static void i2s_ameba_tx_ring_reset(struct i2s_ameba_data *data)
 	sys_cache_data_flush_range(data->tx_ring, CONFIG_I2S_AMEBA_TX_RING_SIZE);
 	data->tx_wr = 0;
 	data->tx_rd = 0;
-	data->tx_rd_ahead = false;
 	data->tx_dma_ready = false;
 	k_sem_reset(&data->tx_free);
 	for (int i = 0; i < CONFIG_I2S_TX_BLOCK_COUNT; i++) {
@@ -175,7 +174,9 @@ static void i2s_ameba_rx_queue_purge(struct i2s_ameba_stream *stream)
 	void *buffer;
 
 	while (k_msgq_get(&stream->out_queue, &buffer, K_NO_WAIT) == 0) {
-		k_mem_slab_free(stream->cfg.mem_slab, buffer);
+		if (buffer != NULL) {
+			k_mem_slab_free(stream->cfg.mem_slab, buffer);
+		}
 	}
 }
 
@@ -214,10 +215,6 @@ sport_end:
 		LOG_DBG("I2S TX FIFO is empty. Deinit AUDIO SPORT.");
 		stream->state = I2S_STATE_READY;
 		AUDIO_SP_Deinit(cfg->index, SP_DIR_TX);
-	} else {
-		/* If state == RUNNING, it means i2s TX underrun. */
-		LOG_ERR("I2S FIFO empty with an error state %d.", stream->state);
-		stream->state = I2S_STATE_ERROR;
 	}
 	return 0;
 }
@@ -279,6 +276,8 @@ static void i2s_ameba_tx_stream_stop(const struct device *dev, bool drop)
 	}
 
 	if (drop) {
+		/* A PREPARE or DROP may come before the FIFO-EMPTY of the underrun */
+		i2s_ameba_tx_sport_fifo_empty_irq(dev, 0);
 		AUDIO_SP_Deinit(cfg->index, SP_DIR_TX);
 		i2s_ameba_tx_ring_reset(data);
 		stream->state = I2S_STATE_READY;
@@ -322,6 +321,19 @@ static void i2s_ameba_rx_stream_stop(const struct device *dev, bool drop)
 	}
 }
 
+/* Fail RX: a reader that waits for a block is woken with a NULL one and gets -EIO */
+static void i2s_ameba_rx_stream_fail(const struct device *dev)
+{
+	struct i2s_ameba_data *data = dev->data;
+	struct i2s_ameba_stream *stream = &data->rx;
+	void *wake = NULL;
+
+	stream->state = I2S_STATE_ERROR;
+	i2s_ameba_rx_stream_stop(dev, false);
+	/* A full queue has no waiting reader */
+	(void)k_msgq_put(&stream->out_queue, &wake, K_NO_WAIT);
+}
+
 static void i2s_ameba_dma_tx_cb(const struct device *dma_dev, void *user_data, uint32_t channel,
 				int status)
 {
@@ -331,7 +343,17 @@ static void i2s_ameba_dma_tx_cb(const struct device *dma_dev, void *user_data, u
 	uint32_t n;
 
 	if (status < 0) {
+		/* The ring keeps raising the error until it is stopped */
 		LOG_ERR("DMA tx is in error state.");
+		stream->state = I2S_STATE_ERROR;
+		i2s_ameba_tx_stream_stop(dev, false);
+		/* Wake a writer that waits for a free slot, it gets -EIO */
+		k_sem_reset(&data->tx_free);
+		return;
+	}
+
+	/* A failed stream waits for PREPARE or DROP */
+	if (stream->state == I2S_STATE_ERROR) {
 		return;
 	}
 
@@ -352,45 +374,23 @@ static void i2s_ameba_dma_tx_cb(const struct device *dma_dev, void *user_data, u
 	}
 #endif
 
-	k_spinlock_key_t key = k_spin_lock(&data->tx_ring_lock);
-	uint32_t queued = data->tx_wr - data->tx_rd;
-
-	/*
-	 * After an underrun tx_rd is one slot ahead of the DMA, so a callback while the DMA is
-	 * still in its slot reads as a whole lap less one: nothing is sent yet.
-	 */
-	if (data->tx_rd_ahead) {
-		if (n == CONFIG_I2S_TX_BLOCK_COUNT - 1U) {
-			k_spin_unlock(&data->tx_ring_lock, key);
-			return;
-		}
-		data->tx_rd_ahead = false;
-	}
-
-	while ((n > 0U) && (queued > 0U)) {
+	n = MIN(n, data->tx_wr - data->tx_rd);
+	while (n--) {
 		i2s_ameba_tx_slot_release(data);
-		n--;
-		queued--;
 	}
 
-	/*
-	 * An underrun while running: the cyclic DMA keeps sending the released slots, which hold
-	 * zeros, instead of the stream stopping with no one to start it again. The DMA has gone n
-	 * slots past the last written one, the next block goes to the slot after the one it is in.
-	 */
-	if ((stream->state == I2S_STATE_RUNNING) && !stream->last_block &&
+	/* Underrun: i2s_write() fails until PREPARE or DROP */
+	if (stream->state == I2S_STATE_RUNNING && !stream->last_block &&
 	    i2s_ameba_tx_ring_empty(data)) {
-		data->tx_rd += n + 1U;
-		data->tx_wr = data->tx_rd;
-		data->tx_rd_ahead = true;
-		k_spin_unlock(&data->tx_ring_lock, key);
+		stream->state = I2S_STATE_ERROR;
+		LOG_ERR("I2S TX underrun");
+		i2s_ameba_tx_stream_stop(dev, false);
 		return;
 	}
-	k_spin_unlock(&data->tx_ring_lock, key);
 
 	if (stream->last_block || i2s_ameba_tx_ring_empty(data) ||
 	    (stream->state != I2S_STATE_RUNNING && stream->state != I2S_STATE_STOPPING)) {
-		i2s_ameba_tx_stream_stop(dev, stream->state == I2S_STATE_ERROR);
+		i2s_ameba_tx_stream_stop(dev, false);
 	}
 }
 
@@ -451,6 +451,7 @@ static void i2s_ameba_dma_rx_cb(const struct device *dma_dev, void *user_data, u
 
 	if (status < 0) {
 		LOG_ERR("DMA rx is in error state.");
+		i2s_ameba_rx_stream_fail(dev);
 		return;
 	}
 
@@ -480,8 +481,7 @@ static void i2s_ameba_dma_rx_cb(const struct device *dma_dev, void *user_data, u
 
 	while (n--) {
 		if (!i2s_ameba_rx_slot_deliver(data)) {
-			i2s_ameba_rx_stream_stop(dev, false);
-			stream->state = I2S_STATE_ERROR;
+			i2s_ameba_rx_stream_fail(dev);
 			return;
 		}
 	}
@@ -1338,7 +1338,10 @@ static int i2s_ameba_read(const struct device *dev, void **mem_block, size_t *si
 		return -EIO;
 	}
 
-	status = k_msgq_get(&stream->out_queue, &buffer, SYS_TIMEOUT_MS(stream->cfg.timeout));
+	/* A failed stream has nothing more to wait for */
+	status = k_msgq_get(&stream->out_queue, &buffer,
+			    stream->state == I2S_STATE_ERROR ? K_NO_WAIT
+							     : SYS_TIMEOUT_MS(stream->cfg.timeout));
 	if (status != 0) {
 		if (stream->state == I2S_STATE_ERROR) {
 			return -EIO;
@@ -1347,6 +1350,17 @@ static int i2s_ameba_read(const struct device *dev, void **mem_block, size_t *si
 			LOG_DBG("need retry");
 			return -EAGAIN;
 		}
+	}
+
+	if (buffer == NULL) {
+		/* Pass the wake-up on to another reader, not into a stream that was prepared */
+		unsigned int key = irq_lock();
+
+		if (stream->state == I2S_STATE_ERROR) {
+			(void)k_msgq_put(&stream->out_queue, &buffer, K_NO_WAIT);
+		}
+		irq_unlock(key);
+		return -EIO;
 	}
 
 	*mem_block = buffer;
@@ -1374,21 +1388,12 @@ static int i2s_ameba_write(const struct device *dev, void *mem_block, size_t siz
 	ret = k_sem_take(&data->tx_free, SYS_TIMEOUT_MS(stream->cfg.timeout));
 	if (ret) {
 		LOG_DBG("k_sem_take returned code %d", ret);
-		return ret;
+		return stream->state == I2S_STATE_ERROR ? -EIO : ret;
 	}
 
 	/* Writers take the free slots in turn */
 	k_mutex_lock(&data->tx_lock, K_FOREVER);
-	{
-		/*
-		 * The DMA callback moves tx_wr on an underrun, while no slot is taken: read it
-		 * after the slot is, under the lock the callback moves it with
-		 */
-		k_spinlock_key_t key = k_spin_lock(&data->tx_ring_lock);
-
-		slot = i2s_ameba_tx_slot(data, data->tx_wr);
-		k_spin_unlock(&data->tx_ring_lock, key);
-	}
+	slot = i2s_ameba_tx_slot(data, data->tx_wr);
 	if (i2s_ameba_two_fifos(data)) {
 		i2s_ameba_block_to_slot(data, slot, mem_block, size);
 	} else {
@@ -1396,12 +1401,7 @@ static int i2s_ameba_write(const struct device *dev, void *mem_block, size_t siz
 		memset(slot + size, 0, stream->cfg.block_size - size);
 	}
 	sys_cache_data_flush_range(slot, stream->cfg.block_size);
-	{
-		k_spinlock_key_t key = k_spin_lock(&data->tx_ring_lock);
-
-		data->tx_wr++;
-		k_spin_unlock(&data->tx_ring_lock, key);
-	}
+	data->tx_wr++;
 
 	/*
 	 * Describe the ring to the DMA before START, building the list takes longer than the

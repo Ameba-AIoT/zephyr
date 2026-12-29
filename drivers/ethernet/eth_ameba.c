@@ -15,6 +15,8 @@
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/phy.h>
 #include <zephyr/random/random.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 #include <zephyr/kernel.h>
 #include "eth.h"
 
@@ -30,6 +32,27 @@ BUILD_ASSERT((CONFIG_ETH_AMEBA_DESC_NUM & (CONFIG_ETH_AMEBA_DESC_NUM - 1)) == 0,
 #define ETH_AMEBA_MDIO_NODE DT_BUS(ETH_AMEBA_PHY_NODE)
 
 #define ETH_AMEBA_CAPS (ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE)
+
+/* The MAC puts 2 bytes ahead of each received frame, and leaves the FCS at its end */
+#define ETH_AMEBA_RX_PAD  2
+#define ETH_AMEBA_FCS_LEN 4
+
+/*
+ * The MAC fills in the IPv4 header checksum and the TCP and UDP checksums of every frame it sends,
+ * and checks them on every frame it receives, Ethernet_Init() switches both on. The ICMP checksum
+ * is not covered, so it is left to the stack.
+ */
+#define ETH_AMEBA_CHKSUM_SUPPORT                                                                   \
+	(ETHERNET_CHECKSUM_SUPPORT_IPV4_HEADER | ETHERNET_CHECKSUM_SUPPORT_TCP |                   \
+	 ETHERNET_CHECKSUM_SUPPORT_UDP)
+
+/* The longest eth_ameba_send() waits for a descriptor when the TX ring is full. A full frame takes
+ * 1.23 ms on the wire at 10 Mbit/s, so this is only reached when the MAC does not send.
+ */
+#define ETH_AMEBA_TX_TIMEOUT K_MSEC(10)
+
+/* The most eth_ameba_tx_offset() moves a frame into its TX buffer */
+#define ETH_AMEBA_TX_OFFSET_MAX 3
 
 /* Used when neither the devicetree nor the OTP holds a MAC address */
 #define ETH_AMEBA_DEFAULT_OUI 0x00, 0xE0, 0x4C
@@ -64,23 +87,176 @@ struct eth_ameba_dev_data {
 	struct eth_phy_dev phy;
 	uint8_t mac_addr[NET_ETH_ADDR_LEN];
 
+#if defined(CONFIG_ETH_AMEBA_MULTICAST_FILTER)
+	/* How many of the joined addresses hash to each of the 64 bits of the filter */
+	uint8_t hash_cnt[64];
+#endif
+
 	struct k_sem rx_sem;
+	/* Given by the TX done interrupt, which is on only while send() waits for a descriptor */
+	struct k_sem tx_sem;
 	struct k_mutex tx_mutex;
 
 	K_KERNEL_STACK_MEMBER(rx_thread_stack, CONFIG_ETH_AMEBA_RX_THREAD_STACK_SIZE);
 	struct k_thread rx_thread;
+
+#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+	struct net_stats_eth stats;
+	/* Held while the counters of the MAC are folded into the stats, any thread may do that */
+	struct k_spinlock stats_lock;
+	/* Values of the 16 bit counters of the MAC at the last read */
+	struct {
+		uint16_t rxerr;
+		uint16_t txerr;
+		uint16_t fae;
+		uint16_t misspkt;
+		uint16_t misspkt_rdu;
+		uint16_t txmcol;
+		uint16_t txabt;
+		uint16_t txunderc;
+	} hw_cnt;
+#endif
 };
+
+#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+/* The stack counts the frames, the bytes, the broadcast and the multicast frames. Here are the
+ * errors, from the counters of the MAC, which are 16 bits wide and wrap around: fold what changed
+ * since the last read into the wider ones of the stack. More than 65535 events between two reads
+ * are lost.
+ */
+static uint32_t eth_ameba_cnt_delta(uint16_t *last, uint16_t now)
+{
+	uint16_t delta = now - *last;
+
+	*last = now;
+
+	return delta;
+}
+
+static void eth_ameba_read_hw_cnt(struct eth_ameba_dev_data *dev_data)
+{
+	struct net_stats_eth *stats = &dev_data->stats;
+	ETHERNET_TypeDef *eth = (ETHERNET_TypeDef *)RMII_REG_BASE;
+	k_spinlock_key_t key = k_spin_lock(&dev_data->stats_lock);
+
+	stats->errors.rx += eth_ameba_cnt_delta(&dev_data->hw_cnt.rxerr, eth->ETH_RXERR);
+	stats->errors.tx += eth_ameba_cnt_delta(&dev_data->hw_cnt.txerr, eth->ETH_TXERR);
+	stats->error_details.rx_align_errors +=
+		eth_ameba_cnt_delta(&dev_data->hw_cnt.fae, eth->ETH_FAE);
+	stats->error_details.rx_missed_errors +=
+		eth_ameba_cnt_delta(&dev_data->hw_cnt.misspkt, eth->ETH_MISSPKT);
+	stats->error_details.rx_no_buffer_count +=
+		eth_ameba_cnt_delta(&dev_data->hw_cnt.misspkt_rdu, eth->ETH_MISSPKT_RDU);
+	stats->error_details.tx_aborted_errors +=
+		eth_ameba_cnt_delta(&dev_data->hw_cnt.txabt, eth->ETH_TXABT);
+	stats->error_details.tx_fifo_errors +=
+		eth_ameba_cnt_delta(&dev_data->hw_cnt.txunderc, eth->ETH_TXUNDERC);
+	stats->collisions += eth_ameba_cnt_delta(&dev_data->hw_cnt.txmcol, eth->ETH_TXMCOL);
+
+	k_spin_unlock(&dev_data->stats_lock, key);
+}
+
+/* The stack asks for the stats several times for every frame, to count it, and only needs the
+ * structure then. The counters of the MAC are read when all the stats are asked for.
+ */
+static struct net_stats_eth *eth_ameba_get_stats_type(const struct device *dev, uint32_t type)
+{
+	struct eth_ameba_dev_data *dev_data = dev->data;
+
+	if (type != ETHERNET_STATS_TYPE_COMMON) {
+		eth_ameba_read_hw_cnt(dev_data);
+	}
+
+	return &dev_data->stats;
+}
+
+#endif /* CONFIG_NET_STATISTICS_ETHERNET */
+
+#if defined(CONFIG_ETH_AMEBA_MULTICAST_FILTER)
+/* Write the hash table of the MAC from the joined addresses, all of it when promiscuous.
+ * ETH_MAR0 holds the 8 bit registers MAR0 to MAR3, MAR0 in the top byte, and ETH_MAR4 holds
+ * MAR4 to MAR7 alike.
+ */
+static void eth_ameba_write_filter(struct eth_ameba_dev_data *dev_data)
+{
+	ETHERNET_TypeDef *eth = (ETHERNET_TypeDef *)RMII_REG_BASE;
+	bool all = (eth->ETH_RCR & BIT_AAP) != 0;
+	uint32_t table[2] = {0};
+
+	for (uint32_t i = 0; i < ARRAY_SIZE(dev_data->hash_cnt); i++) {
+		if (all || dev_data->hash_cnt[i] != 0) {
+			table[i / 32] |= BIT(i % 32);
+		}
+	}
+
+	eth->ETH_MAR0 = BSWAP_32(table[0]);
+	eth->ETH_MAR4 = BSWAP_32(table[1]);
+}
+
+/* The hash of an address is the upper 6 bits of its Ethernet CRC, as for the other Realtek MACs:
+ * the CRC of crc32_ieee() before its final inversion, with the bits reversed.
+ */
+static void eth_ameba_set_filter(struct eth_ameba_dev_data *dev_data,
+				 const struct ethernet_filter *filter)
+{
+	uint32_t crc = ~crc32_ieee(filter->mac_address.addr, NET_ETH_ADDR_LEN);
+	uint32_t hash = __RBIT(crc) >> 26;
+
+	if (filter->set) {
+		dev_data->hash_cnt[hash]++;
+	} else if (dev_data->hash_cnt[hash] != 0) {
+		dev_data->hash_cnt[hash]--;
+	}
+
+	eth_ameba_write_filter(dev_data);
+}
+#endif /* CONFIG_ETH_AMEBA_MULTICAST_FILTER */
 
 static enum ethernet_hw_caps eth_ameba_caps(const struct device *dev)
 {
+	enum ethernet_hw_caps caps = ETH_AMEBA_CAPS;
+
 	ARG_UNUSED(dev);
-	return ETH_AMEBA_CAPS;
+
+	if (IS_ENABLED(CONFIG_NET_PROMISCUOUS_MODE)) {
+		caps |= ETHERNET_PROMISC_MODE;
+	}
+
+	if (IS_ENABLED(CONFIG_NET_CHECKSUM_OFFLOAD)) {
+		caps |= ETHERNET_HW_TX_CHKSUM_OFFLOAD | ETHERNET_HW_RX_CHKSUM_OFFLOAD;
+	}
+
+	if (IS_ENABLED(CONFIG_NET_VLAN)) {
+		caps |= ETHERNET_HW_VLAN;
+	}
+
+	if (IS_ENABLED(CONFIG_ETH_AMEBA_MULTICAST_FILTER)) {
+		caps |= ETHERNET_HW_FILTERING;
+	}
+
+	return caps;
+}
+
+static int eth_ameba_get_config(const struct device *dev, enum ethernet_config_type type,
+				struct ethernet_config *config)
+{
+	ARG_UNUSED(dev);
+
+	switch (type) {
+	case ETHERNET_CONFIG_TYPE_RX_CHECKSUM_SUPPORT:
+	case ETHERNET_CONFIG_TYPE_TX_CHECKSUM_SUPPORT:
+		config->chksum_support = ETH_AMEBA_CHKSUM_SUPPORT;
+		return 0;
+	default:
+		return -ENOTSUP;
+	}
 }
 
 static int eth_ameba_set_config(const struct device *dev, enum ethernet_config_type type,
 				const struct ethernet_config *config)
 {
 	struct eth_ameba_dev_data *const dev_data = dev->data;
+	ETHERNET_TypeDef *eth = (ETHERNET_TypeDef *)RMII_REG_BASE;
 
 	switch (type) {
 	case ETHERNET_CONFIG_TYPE_MAC_ADDRESS:
@@ -88,12 +264,90 @@ static int eth_ameba_set_config(const struct device *dev, enum ethernet_config_t
 		Ethernet_SetMacAddr(dev_data->mac_addr);
 		return net_if_set_link_addr(dev_data->iface, dev_data->mac_addr,
 					    sizeof(dev_data->mac_addr), NET_LINK_ETHERNET);
+	case ETHERNET_CONFIG_TYPE_PROMISC_MODE:
+		if (!IS_ENABLED(CONFIG_NET_PROMISCUOUS_MODE)) {
+			return -ENOTSUP;
+		}
+
+		/* AAP: also accept the unicast frames for other stations. The frames for this
+		 * station, the broadcasts and the multicasts are accepted without it.
+		 */
+		if (config->promisc_mode == ((eth->ETH_RCR & BIT_AAP) != 0)) {
+			return -EALREADY;
+		}
+
+		if (config->promisc_mode) {
+			eth->ETH_RCR |= BIT_AAP;
+		} else {
+			eth->ETH_RCR &= ~BIT_AAP;
+		}
+
+#if defined(CONFIG_ETH_AMEBA_MULTICAST_FILTER)
+		/* Promiscuous also means the groups that were not joined */
+		eth_ameba_write_filter(dev_data);
+#endif
+
+		return 0;
 	case ETHERNET_CONFIG_TYPE_FILTER:
-		/* The MAC accepts all multicast frames, there is no list to keep */
+#if defined(CONFIG_ETH_AMEBA_MULTICAST_FILTER)
+		if (config->filter.type != ETHERNET_FILTER_TYPE_DST_MAC_ADDRESS ||
+		    !(config->filter.mac_address.addr[0] & 0x01)) {
+			return -ENOTSUP;
+		}
+
+		eth_ameba_set_filter(dev_data, &config->filter);
+#endif
+		/* Without the filter the MAC accepts all multicast frames */
 		return 0;
 	default:
 		return -ENOTSUP;
 	}
+}
+
+/* The sender is faster than the wire: wait for the MAC to send a frame, do not drop one */
+static uint8_t *eth_ameba_wait_tx(struct eth_ameba_dev_data *dev_data)
+{
+	ETHERNET_TypeDef *eth = (ETHERNET_TypeDef *)RMII_REG_BASE;
+	k_timepoint_t end = sys_timepoint_calc(ETH_AMEBA_TX_TIMEOUT);
+	uint8_t *buf;
+
+	k_sem_reset(&dev_data->tx_sem);
+
+	/* The status is latched from earlier frames, clear it before the check of the ring */
+	eth->ETH_ISR = BIT_ISR_TOK_TI;
+	eth->ETH_IMR |= BIT_IMR_TOK_TI;
+
+	while ((buf = Ethernet_GetTXPktInfo(&dev_data->handle)) == NULL) {
+		if (k_sem_take(&dev_data->tx_sem, sys_timepoint_timeout(end)) != 0) {
+			break;
+		}
+	}
+
+	eth->ETH_IMR &= ~BIT_IMR_TOK_TI;
+
+	return buf;
+}
+
+/* How far into the TX buffer to write the frame. memcpy() copies by words only when both ends are
+ * aligned. The pieces of a packet start on word boundaries, their places in the frame mostly do
+ * not (the Ethernet header is 14 bytes), so line up the longest one.
+ */
+static size_t eth_ameba_tx_offset(struct net_pkt *pkt)
+{
+	size_t pos = 0;
+	size_t max_len = 0;
+	size_t offset = 0;
+
+	for (struct net_buf *frag = pkt->buffer; frag != NULL; frag = frag->frags) {
+		if (frag->len > max_len) {
+			max_len = frag->len;
+			offset = ((uintptr_t)frag->data - pos) & 3U;
+		}
+
+		pos += frag->len;
+	}
+
+	return offset;
 }
 
 static int eth_ameba_send(const struct device *dev, struct net_pkt *pkt)
@@ -104,7 +358,7 @@ static int eth_ameba_send(const struct device *dev, struct net_pkt *pkt)
 	uint8_t *buf;
 	int ret = 0;
 
-	if (len > ETH_MAX_BUF_SIZE) {
+	if (len > ETH_MAX_BUF_SIZE - ETH_AMEBA_TX_OFFSET_MAX) {
 		LOG_ERR("TX frame too large: %zu", len);
 		return -EMSGSIZE;
 	}
@@ -113,10 +367,20 @@ static int eth_ameba_send(const struct device *dev, struct net_pkt *pkt)
 
 	buf = Ethernet_GetTXPktInfo(&dev_data->handle);
 	if (buf == NULL) {
+		buf = eth_ameba_wait_tx(dev_data);
+	}
+
+	if (buf == NULL) {
 		LOG_ERR("TX ring full");
 		ret = -EAGAIN;
 		goto out;
 	}
+
+	/* The TX DMA takes any byte address, point the descriptor at the start of the frame.
+	 * Ethernet_GetTXPktInfo() rounds it down to the start of the buffer again.
+	 */
+	buf += eth_ameba_tx_offset(pkt);
+	dev_data->handle.ETH_TxDesc[dev_data->handle.ETH_TxDescCurrentNum].addr = (uint32_t)buf;
 
 	if (net_pkt_read(pkt, buf, len) != 0) {
 		ret = -EIO;
@@ -129,7 +393,61 @@ static int eth_ameba_send(const struct device *dev, struct net_pkt *pkt)
 out:
 	k_mutex_unlock(&dev_data->tx_mutex);
 
+#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+	/* The stack counts every failed send in errors.tx, only the drop is added here */
+	if (ret == -EAGAIN) {
+		k_spinlock_key_t key = k_spin_lock(&dev_data->stats_lock);
+
+		dev_data->stats.tx_dropped++;
+		k_spin_unlock(&dev_data->stats_lock, key);
+	}
+#endif
+
 	return ret;
+}
+
+/*
+ * Make a net_pkt of the frame. The frame starts 2 bytes into the buffer, and memcpy() copies by
+ * words only when both ends are aligned: a copy that starts at the frame is done byte by byte,
+ * about 4 times slower. So the 2 bytes are copied along, from the start of the buffer to the start
+ * of the first fragment, and dropped afterwards.
+ */
+static struct net_pkt *eth_ameba_rx_pkt(struct net_if *iface, const uint8_t *buf, size_t len)
+{
+	size_t left = len + ETH_AMEBA_RX_PAD;
+	struct net_buf *frag;
+	struct net_pkt *pkt;
+
+	pkt = net_pkt_rx_alloc_on_iface(iface, K_MSEC(100));
+	if (pkt == NULL) {
+		return NULL;
+	}
+
+	/* The room for the 2 bytes is asked as headroom, the length is limited to the MTU */
+	if (net_pkt_alloc_buffer_with_reserve(pkt, len, ETH_AMEBA_RX_PAD, 0, K_MSEC(100)) != 0) {
+		net_pkt_unref(pkt);
+		return NULL;
+	}
+
+	/* Use the headroom for the 2 bytes */
+	net_buf_reserve(pkt->buffer, 0);
+	for (frag = pkt->buffer; frag != NULL && left > 0; frag = frag->frags) {
+		size_t n = MIN(left, net_buf_tailroom(frag));
+
+		net_buf_add_mem(frag, buf, n);
+		buf += n;
+		left -= n;
+	}
+
+	if (left != 0) {
+		net_pkt_unref(pkt);
+		return NULL;
+	}
+
+	net_buf_pull(pkt->buffer, ETH_AMEBA_RX_PAD);
+	net_pkt_cursor_init(pkt);
+
+	return pkt;
 }
 
 /* Give the frame at the head of the ring to the stack. Returns false when the ring is empty. */
@@ -143,20 +461,19 @@ static bool eth_ameba_rx_one(struct eth_ameba_dev_data *dev_data)
 		return false;
 	}
 
-	/* The MAC puts 2 bytes ahead of the frame. Nothing is left without them */
-	if (meta.pkt_len > 2 && !meta.csum_ip && !meta.csum_l4 && !meta.rx_crc_err) {
-		pkt = net_pkt_rx_alloc_with_buffer(dev_data->iface, meta.pkt_len - 2, AF_UNSPEC, 0,
-						   K_MSEC(100));
+	/* The length counts the frame and its FCS, not the 2 bytes ahead of the frame */
+	if (meta.pkt_len > ETH_AMEBA_FCS_LEN && !meta.csum_ip && !meta.csum_l4 &&
+	    !meta.rx_crc_err) {
+		size_t len = meta.pkt_len - ETH_AMEBA_FCS_LEN;
+
+		pkt = eth_ameba_rx_pkt(dev_data->iface, buf, len);
 		if (pkt == NULL) {
 			eth_stats_update_errors_rx(dev_data->iface);
 			LOG_ERR("Could not allocate rx buffer");
-		} else if (net_pkt_write(pkt, buf + 2, meta.pkt_len - 2) != 0) {
-			eth_stats_update_errors_rx(dev_data->iface);
-			net_pkt_unref(pkt);
 		} else if (net_recv_data(dev_data->iface, pkt) < 0) {
 			net_pkt_unref(pkt);
 		}
-	} else if (meta.pkt_len > 2) {
+	} else if (meta.pkt_len > ETH_AMEBA_FCS_LEN) {
 		eth_stats_update_errors_rx(dev_data->iface);
 	}
 
@@ -212,6 +529,10 @@ static void eth_ameba_isr(const struct device *dev)
 	if (status & (BIT_ISR_ROK | BIT_ISR_RDU1)) {
 		k_sem_give(&dev_data->rx_sem);
 	}
+
+	if (status & BIT_ISR_TOK_TI) {
+		k_sem_give(&dev_data->tx_sem);
+	}
 }
 
 static void eth_ameba_init_mac_addr(struct eth_ameba_dev_data *dev_data)
@@ -238,6 +559,7 @@ static int eth_ameba_initialize(const struct device *dev)
 
 	k_mutex_init(&dev_data->tx_mutex);
 	k_sem_init(&dev_data->rx_sem, 0, 1);
+	k_sem_init(&dev_data->tx_sem, 0, 1);
 
 	/* The clock is shared, so do not bail out if it is on already */
 	res = clock_control_on(dev_cfg->clock_dev, dev_cfg->clock_subsys);
@@ -289,6 +611,12 @@ static int eth_ameba_initialize(const struct device *dev)
 		return -EIO;
 	}
 
+	if (IS_ENABLED(CONFIG_ETH_AMEBA_MULTICAST_FILTER)) {
+		/* Ethernet_Init() accepts every group, start empty and fill as they are joined */
+		((ETHERNET_TypeDef *)RMII_REG_BASE)->ETH_MAR0 = 0;
+		((ETHERNET_TypeDef *)RMII_REG_BASE)->ETH_MAR4 = 0;
+	}
+
 	dev_cfg->config_irq();
 
 	k_thread_create(&dev_data->rx_thread, dev_data->rx_thread_stack,
@@ -335,7 +663,11 @@ static const struct ethernet_api eth_ameba_api = {
 	.iface_api.init = eth_ameba_iface_init,
 	.get_capabilities = eth_ameba_caps,
 	.set_config = eth_ameba_set_config,
+	.get_config = eth_ameba_get_config,
 	.get_phy = eth_ameba_phy_get,
+#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+	.get_stats_type = eth_ameba_get_stats_type,
+#endif
 	.send = eth_ameba_send,
 };
 

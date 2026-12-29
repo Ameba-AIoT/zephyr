@@ -5,18 +5,13 @@
  */
 
 #include <zephyr/arch/arm/mmu/arm_mmu.h>
+#include <zephyr/linker/linker-defs.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/toolchain.h>
 
 #include "mmu_regions.h"
 
-extern char _vector_start[];
-extern char __image2_backtrace_start__[];
-extern char __image2_backtrace_end__[];
-extern char _image_ram_end[];
-
-/* Sizes from boot_section.ld: with XIP, arch_data_copy() would undo a runtime patch. */
-extern char __amebasmart_psram_image2_size[];
+/* Sizes from soc_symbols.ld: with XIP, arch_data_copy() would undo a runtime patch. */
 extern char __amebasmart_dram_beyond_size[];
 #ifdef CONFIG_XIP
 extern char __amebasmart_xip_flash_hi_start[];
@@ -33,7 +28,7 @@ enum amebasmart_mmu_region_idx {
 	REGION_PERIPHERAL,
 	REGION_DRAM_BELOW,
 	REGION_VECTOR_TABLE,
-	REGION_PSRAM_IMAGE2,
+	REGION_RAMFUNC,
 	REGION_DRAM_BEYOND,
 	REGION_HIGH_PERIPHERAL,
 	REGION_COUNT,
@@ -90,15 +85,22 @@ static struct arm_mmu_region amebasmart_mmu_regions[REGION_COUNT] = {
 			MATTR_CACHE_INNER_WB_WA | MPERM_R | MPERM_W |
 			MATTR_MAY_MAP_L1_SECTION),
 
+#ifndef CONFIG_XIP
 	/* ARMv7-A vector table page (rom_start), 4 KB, strongly-ordered R+X. */
 	[REGION_VECTOR_TABLE] = MMU_REGION_FLAT_ENTRY(
 		"vector_table", POINTER_TO_UINT(_vector_start), KB(4),
 		MT_STRONGLY_ORDERED | MPERM_R | MPERM_X),
+#else
+	/* Flash page of rom_start, below __text_region_start (zephyr_code). */
+	[REGION_VECTOR_TABLE] = MMU_REGION_FLAT_ENTRY(
+		"vector_table", ROUND_DOWN(CONFIG_FLASH_BASE_ADDRESS, KB(4)), KB(4),
+		MT_NORMAL | MATTR_SHARED | MATTR_CACHE_OUTER_WB_nWA |
+			MATTR_CACHE_INNER_WB_nWA | MPERM_R | MPERM_X),
+#endif
 
-	/* HAL code in .psram_image2.text.data. */
-	[REGION_PSRAM_IMAGE2] = MMU_REGION_FLAT_ENTRY(
-		"psram_image2", POINTER_TO_UINT(__image2_backtrace_start__),
-		POINTER_TO_UINT(__amebasmart_psram_image2_size),
+	/* .ramfunc: code that must not run from flash. */
+	[REGION_RAMFUNC] = MMU_REGION_FLAT_ENTRY(
+		"ramfunc", POINTER_TO_UINT(__ramfunc_start), POINTER_TO_UINT(__ramfunc_size),
 		MT_NORMAL | MATTR_SHARED | MATTR_CACHE_OUTER_WB_nWA |
 			MATTR_CACHE_INNER_WB_nWA | MPERM_R | MPERM_X),
 

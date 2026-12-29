@@ -19,11 +19,7 @@ if(CONFIG_MCUBOOT)
 
 else()
   # CA32 Cortex-A32: Zephyr application domain
-  if(CONFIG_AMEBASMART_IMG2_FLASH)
-    set(SOC_LINKER_SCRIPT ${CMAKE_CURRENT_LIST_DIR}/linker_xip.ld CACHE INTERNAL "")
-  else()
-    set(SOC_LINKER_SCRIPT ${ZEPHYR_BASE}/include/zephyr/arch/arm/cortex_a_r/scripts/linker.ld CACHE INTERNAL "")
-  endif()
+  set(SOC_LINKER_SCRIPT ${ZEPHYR_BASE}/include/zephyr/arch/arm/cortex_a_r/scripts/linker.ld CACHE INTERNAL "")
 
   # amebasmart HAL blobs require the v7-a+neon-fp16/fpu hard-float multilib.
   # TOOLCHAIN_C_FLAGS uses -mfpu=neon-fp-armv8 which has no matching multilib in
@@ -71,7 +67,10 @@ else()
   zephyr_library_sources_ifdef(CONFIG_PM pm.c ameba_pmc.c
                                ${CMAKE_CURRENT_LIST_DIR}/../common/ameba_lpm_timer.c)
 
-  zephyr_linker_sources(RAM_SECTIONS SORT_KEY 0x0 boot_section.ld)
+  zephyr_linker_sources(RAMFUNC_SECTION ${CMAKE_CURRENT_LIST_DIR}/../common/ram_function_section.ld)
+  zephyr_linker_sources(ROM_START SORT_KEY 0x2start start_section.ld)
+  zephyr_linker_sources(RWDATA ram_data_section.ld)
+  zephyr_linker_sources(RAM_SECTIONS soc_symbols.ld)
 
 endif()
 

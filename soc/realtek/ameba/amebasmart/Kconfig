@@ -8,15 +8,14 @@ config SOC_RTL8730E_CA32
 	select CPU_HAS_FPU
 	select FPU
 	select HAS_PM
+	select ARCH_HAS_RAMFUNC_SUPPORT
 
 config AMEBASMART_IMG2_FLASH
-	bool
-	depends on SOC_RTL8730E_CA32
-	select XIP
+	def_bool y
+	depends on SOC_RTL8730E_CA32 && XIP
 	help
-	  SDK CONFIG_IMG2_FLASH layout (rtl8730e_evb//xip): KM4 and CA32
-	  execute in place from NOR flash. The only supported way to enable
-	  XIP on the CA32.
+	  SDK CONFIG_IMG2_FLASH layout: KM4 and CA32 execute in place from
+	  NOR flash. CA32 XIP always uses it; build for rtl8730e_evb//xip.
 
 # KM4 — MCUboot bootloader domain
 config SOC_RTL8730E_KM4

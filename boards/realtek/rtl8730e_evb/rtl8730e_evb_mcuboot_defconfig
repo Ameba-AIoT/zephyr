@@ -1,8 +1,14 @@
 # Copyright (c) 2026 Realtek Semiconductor Corp.
 # SPDX-License-Identifier: Apache-2.0
 
-CONFIG_XIP=n
-CONFIG_MCUBOOT_ACTION_HOOKS=y
-CONFIG_MINIMAL_LIBC=y
-CONFIG_MAIN_STACK_SIZE=8192
-CONFIG_MBEDTLS_PSA_KEY_SLOT_COUNT=4
+# sysbuild builds two images for rtl8730e_evb//mcuboot, MCUboot (KM4) and the
+# application (CA32), and both read this file. Only put common settings here; settings
+# that differ between the two go to Kconfig.defconfig (if MCUBOOT / if !MCUBOOT).
+
+# Neither runs from flash: MCUboot is in SRAM, the application in DRAM
+# CONFIG_XIP is not set
+
+# UART console via Ameba LogUART driver
+CONFIG_SERIAL=y
+CONFIG_CONSOLE=y
+CONFIG_UART_CONSOLE=y

@@ -9,9 +9,8 @@
  * numbered `.sramdram.only.text.<N>` variants gcc emits for the same section
  * inside the prebuilt km4/lib_chipinfo.a (ameba_rom_patch.o).
  *
- * This is deliberately NOT the CA32 boot_section.ld in this same directory:
- * that one 4 KB-aligns the section for the CA32 app's MMU R+X remap and
- * defines a CA32-only IPC symbol. KM4 MCUboot is already fully SRAM-resident
+ * The CA32 app puts the same code in the 4 KB-aligned .ramfunc instead, for
+ * its MMU R+X mapping. KM4 MCUboot is already fully SRAM-resident
  * (CONFIG_XIP=n, see loader_section.ld) with an extremely tight ROM boot-copy
  * window, so it needs none of that — just an explicit home for this section
  * instead of letting the linker orphan-place it.

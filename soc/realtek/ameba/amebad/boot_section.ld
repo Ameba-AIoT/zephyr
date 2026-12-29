@@ -18,11 +18,6 @@ SECTION_PROLOGUE(.psram_image2.text.data,,)
 	*(*.sramdram.only.text)
 	*(.wlan.critical.text*)
 
-	. = ALIGN(4);
-	__ipc_table_start__ = .;
-	KEEP(*(*.ipc.table.data*))
-	__ipc_table_end__ = .;
-
 	/*-----------------*/
 	__image2_backtrace_end__ = .;
 

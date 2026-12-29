@@ -8,6 +8,7 @@ menuconfig ETH_AMEBA
 	depends on DT_HAS_REALTEK_AMEBA_MAC_ENABLED
 	select PINCTRL
 	select MDIO
+	select NET_CHECKSUM_OFFLOAD_SUPPORTED if NET_L2_ETHERNET
 	help
 	  Enable AMEBA Ethernet driver. The PHY is reached through the MDIO driver, MDIO_AMEBA.
 
@@ -28,5 +29,15 @@ config ETH_AMEBA_DESC_NUM
 	help
 	  Number of descriptors of the TX ring and of the RX ring. The RX ring size register takes
 	  the count minus one as a mask, so it must be a power of two.
+
+config ETH_AMEBA_MULTICAST_FILTER
+	bool "Receive only the joined multicast groups"
+	# The stack does not tell the driver about the groups joined on a VLAN interface
+	depends on NET_NATIVE_IP && !NET_VLAN
+	select CRC
+	help
+	  Use the 64 bit hash table of the MAC: it takes the frames of the groups the
+	  stack joined, and drops most of the other multicast frames. Without this
+	  every multicast frame is received.
 
 endif # ETH_AMEBA

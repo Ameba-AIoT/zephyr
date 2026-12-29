@@ -29,6 +29,23 @@ function(ameba_link_closure target out)
 endfunction()
 
 function(ameba_section_rename_hook)
+  # Each data path names the placement files it needs.
+  set(groups)
+  if(CONFIG_AMEBA_SRAM_OPT_WIFI)
+    list(APPEND groups kernel net wifi)
+  endif()
+  if(CONFIG_AMEBA_SRAM_OPT_ETH)
+    list(APPEND groups kernel net eth)
+  endif()
+  if(NOT groups)
+    return()
+  endif()
+  list(REMOVE_DUPLICATES groups)
+  set(configs ${groups})
+  list(TRANSFORM configs PREPEND ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/section_placement/)
+  list(TRANSFORM configs APPEND .json5)
+  list(JOIN groups ", " group_names)
+
   # Take the archives from what zephyr_pre0 actually links, so every library on
   # the link line is covered without a list kept by hand. Skip INTERFACE
   # libraries (no code) and IMPORTED ones (prebuilt files, not ours to rewrite).
@@ -44,12 +61,11 @@ function(ameba_section_rename_hook)
     endif()
   endforeach()
 
-  set(config ${ZEPHYR_BASE}/soc/realtek/ameba/common/section_placement.json5)
   set(stamp ${PROJECT_BINARY_DIR}/ameba_section_rename.stamp)
   add_custom_command(
     OUTPUT ${stamp}
     COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_BASE}/soc/realtek/ameba/common/section_rename.py
-            --config ${config}
+            --config ${configs}
             --ar ${CMAKE_AR}
             --objcopy ${CMAKE_OBJCOPY}
             --objdump ${CMAKE_OBJDUMP}
@@ -58,14 +74,16 @@ function(ameba_section_rename_hook)
             $<$<BOOL:${CMAKE_VERBOSE_MAKEFILE}>:--verbose>
             ${archives}
     DEPENDS ${libs}
-            ${config}
+            ${configs}
             ${ZEPHYR_BASE}/soc/realtek/ameba/common/section_rename.py
-    COMMENT "Renaming sections of functions listed in ${config}"
+    COMMENT "Renaming sections for SRAM placement: ${group_names}"
     COMMAND_EXPAND_LISTS
     VERBATIM
   )
   add_custom_target(ameba_section_rename DEPENDS ${stamp})
   add_dependencies(zephyr_pre0 ameba_section_rename)
+  # ninja does not see the archives change, so relink when the stamp does.
+  set_property(TARGET zephyr_interface APPEND PROPERTY INTERFACE_LINK_DEPENDS ${stamp})
 endfunction()
 
 cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL ameba_section_rename_hook)

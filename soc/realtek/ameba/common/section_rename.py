@@ -5,10 +5,13 @@
 
 """
 Rename the `.text.<func>` input section of the listed functions in Zephyr-built
-archives, so that common/ram_function_section.ld places them in .ramfunc.
+archives, so that the .ramfunc output section claims them.
 
 The generic `*(".text.*")` rule of the main linker script comes before .ramfunc,
 so the rename is what lets .ramfunc claim them.
+
+Each placement file is one group, named after the file. Its functions go to
+.ramfunc.<group>.
 """
 
 import argparse
@@ -37,16 +40,18 @@ def load_json5(path):
         sys.exit(f'{path}: JSON5 parse error: {e}')
 
 
-def load_placements(path):
-    """Return {func: section} from the placement file."""
+def load_placements(paths):
+    """Return {func: section} from the placement files."""
     placements = {}
-    for entry in load_json5(path):
-        func, section = entry.get('func'), entry.get('section')
-        if not func or not section:
-            sys.exit(f'{path}: entry needs both "func" and "section": {entry}')
-        if placements.get(func, section) != section:
-            sys.exit(f'{path}: {func} is already assigned to {placements[func]}')
-        placements[func] = section
+    for path in paths:
+        group = Path(path).stem
+        for entry in load_json5(path):
+            if entry.keys() != {'func'} or not entry['func']:
+                sys.exit(f'{path}: entry takes "func" and nothing else: {entry}')
+            func, section = entry['func'], f'.ramfunc.{group}'
+            if placements.get(func, section) != section:
+                sys.exit(f'{path}: {func} is already assigned to {placements[func]}')
+            placements[func] = section
     return placements
 
 
@@ -78,14 +83,22 @@ def func_of(section, prefix):
     return CLONE_SUFFIX.split(section[len(prefix) :], maxsplit=1)[0]
 
 
-def to_rename(sections, placements):
-    """Return [(old, new)] for the sections that still need renaming."""
+def to_rename(sections, placements, groups):
+    """Return [(old, new)] for the sections that need renaming."""
     out = []
     for section in sections:
         if section.startswith('.text.'):
             func = func_of(section, '.text.')
             if func in placements:
                 out.append((section, placements[func] + section[len('.text') :]))
+            continue
+        # Renamed by an earlier run: follow the list if the entry moved or is gone.
+        for group in groups:
+            prefix = f'.ramfunc.{group}.'
+            if section.startswith(prefix):
+                target = placements.get(func_of(section, prefix), '.text')
+                if target != f'.ramfunc.{group}':
+                    out.append((section, f'{target}.{section[len(prefix) :]}'))
     return out
 
 
@@ -103,11 +116,11 @@ def placed(sections, placements):
     return found
 
 
-def process_archive(archive, placements, tools, tmp_root, verbose):
+def process_archive(archive, placements, groups, tools, tmp_root, verbose):
     """Rename sections in one archive. Returns the set of functions found."""
     all_sections = [s for secs in section_names(tools['objdump'], archive).values() for s in secs]
     found = placed(all_sections, placements)
-    if not to_rename(all_sections, placements):
+    if not to_rename(all_sections, placements, groups):
         # Already renamed, or none of the listed functions is in here.
         return found
 
@@ -126,7 +139,8 @@ def process_archive(archive, placements, tools, tmp_root, verbose):
         extracted.append(slot / member)
 
     for obj in extracted:
-        renames = to_rename(section_names(tools['objdump'], obj).get(obj.name, []), placements)
+        sections = section_names(tools['objdump'], obj).get(obj.name, [])
+        renames = to_rename(sections, placements, groups)
         if not renames:
             continue
         args = []
@@ -149,7 +163,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument('--config', required=True, help='JSON5 placement file')
+    parser.add_argument('--config', required=True, nargs='+', help='JSON5 placement files')
     parser.add_argument('--ar', required=True)
     parser.add_argument('--objcopy', required=True)
     parser.add_argument('--objdump', required=True)
@@ -162,13 +176,15 @@ def main():
     args = parser.parse_args()
 
     placements = load_placements(args.config)
+    # Every list next to the given ones, including those this build leaves out.
+    groups = sorted({p.stem for c in args.config for p in Path(c).parent.glob('*.json5')})
     tools = {'ar': args.ar, 'objcopy': args.objcopy, 'objdump': args.objdump}
 
     found = set()
     with tempfile.TemporaryDirectory(prefix='section_rename_') as tmp_root:
         for archive in map(Path, args.archives):
             if archive.is_file():
-                found |= process_archive(archive, placements, tools, tmp_root, args.verbose)
+                found |= process_archive(archive, placements, groups, tools, tmp_root, args.verbose)
 
     missing = sorted(set(placements) - found)
     for func in missing:
