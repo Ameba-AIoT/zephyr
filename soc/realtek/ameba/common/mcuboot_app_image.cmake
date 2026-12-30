@@ -331,8 +331,90 @@ else()
     )
   endif()
 
+  # RSIP: encrypt the NP blob and the NS image, sign with IV and RSIPConfig TLVs
+  set(tfm_rsip_enable OFF)
+  if(CONFIG_SOC_SERIES_RTL8720F)
+    ameba_rsip_read_manifest(tfm_rsip_enable tfm_image2_iv)
+  endif()
+  if(tfm_rsip_enable)
+    dt_prop(primary_logic_addr PATH "/zephyr,user" PROPERTY "primary-logic-addr")
+    dt_prop(secondary_logic_addr PATH "/zephyr,user" PROPERTY "secondary-logic-addr")
+    math(EXPR tfm_ns_rsip_addr "${primary_logic_addr} + ${CONFIG_ROM_START_OFFSET}")
+    # RSIPConfig, as manifest_manager.py: image2 mode in bit[5:4], the rest invalid
+    file(READ "${td}/manifest_formatted.json" tfm_manifest_json)
+    string(JSON tfm_rsip_mode GET "${tfm_manifest_json}" "image2" "rsip_mode")
+    set(tfm_rsip_gcm 0)
+    if(tfm_rsip_mode EQUAL 2)
+      string(JSON tfm_rsip_tag_len GET "${tfm_manifest_json}" "image2" "rsip_gcm_tag_len")
+      if(NOT tfm_rsip_tag_len EQUAL 4 AND NOT tfm_rsip_tag_len EQUAL 8
+         AND NOT tfm_rsip_tag_len EQUAL 16)
+        message(FATAL_ERROR "rtl8720f RSIP: unsupported rsip_gcm_tag_len ${tfm_rsip_tag_len}")
+      endif()
+      math(EXPR tfm_rsip_tag_field "(${tfm_rsip_tag_len} / 4) >> 1")
+      math(EXPR tfm_rsip_cfg "0xCC | (${tfm_rsip_mode} << 4) | ${tfm_rsip_tag_field}"
+           OUTPUT_FORMAT HEXADECIMAL)
+      set(tfm_rsip_gcm 1)
+    else()
+      math(EXPR tfm_rsip_cfg "0xCF | (${tfm_rsip_mode} << 4)" OUTPUT_FORMAT HEXADECIMAL)
+    endif()
+    set(tfm_ns_rsip_tlv
+      --custom-tlv ${CONFIG_AMEBA_RSIP_IV_TYPE_IN_TLV} 0x${tfm_image2_iv}
+      --custom-tlv ${CONFIG_AMEBA_RSIP_CFG_TYPE_IN_TLV} ${tfm_rsip_cfg}
+    )
+    set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
+      COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+              --post-build-dir ${td} pad
+              --input-file ${td}/app0_cuted.bin
+              --length 32 #NOTE: rsip require 32byte alignment
+      COMMAND ${CMAKE_COMMAND} -E chdir "${td}/"
+              ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+              --post-build-dir ${td} rsip
+              --input-file ${td}/app0_cuted.bin
+              --output-file ${td}/app0_rsip.bin
+              --address ${tfm_ns_rsip_addr}
+              --type image2
+      COMMAND ${CMAKE_COMMAND} -E copy ${td}/app0_rsip.bin ${td}/app0_cuted.bin
+      COMMAND ${CMAKE_COMMAND} -E chdir "${td}/"
+              ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+              --post-build-dir ${td} rsip
+              --input-file ${origin_secondary_image}
+              --output-file ${td}/app1_rsip.bin
+              --address ${secondary_logic_addr}
+              --type image2
+    )
+    set(tfm_ns_app1 ${td}/app1_rsip.bin)
+    set(tfm_ns_app0 ${td}/app0_cuted.bin)
+    if(tfm_rsip_gcm)
+      # GCM: each region is preceded by its tag block (as the SDK loader expects)
+      set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
+        COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+                --post-build-dir ${td} pad --input-file ${td}/app0_rsip_tag.bin --length 32
+        COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+                --post-build-dir ${td} prepend_header
+                --input-file ${td}/app0_rsip_tag.bin --output-file ${td}/app0_gcm_prep.bin
+        COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+                --post-build-dir ${td} pad --input-file ${td}/app1_rsip_tag.bin --length 32
+        COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+                --post-build-dir ${td} prepend_header
+                --input-file ${td}/app1_rsip_tag.bin --output-file ${td}/app1_gcm_prep.bin
+        COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+                --post-build-dir ${td} helper merge --output-file ${td}/app0_gcm.bin
+                --input-file ${td}/app0_gcm_prep.bin ${td}/app0_rsip.bin
+        COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
+                --post-build-dir ${td} helper merge --output-file ${td}/app1_gcm.bin
+                --input-file ${td}/app1_gcm_prep.bin ${td}/app1_rsip.bin
+      )
+      set(tfm_ns_app1 ${td}/app1_gcm.bin)
+      set(tfm_ns_app0 ${td}/app0_gcm.bin)
+    endif()
+  else()
+    set(tfm_ns_rsip_tlv)
+    set(tfm_ns_app1 ${origin_secondary_image})
+    set(tfm_ns_app0 ${td}/app0_cuted.bin)
+  endif()
+
   set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
-    COMMAND ${CMAKE_COMMAND} -E cat ${origin_secondary_image} ${td}/app0_cuted.bin
+    COMMAND ${CMAKE_COMMAND} -E cat ${tfm_ns_app1} ${tfm_ns_app0}
                 > ${td}/app.bin
     COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py
             --post-build-dir ${td} pad
@@ -352,6 +434,7 @@ else()
           -v ${CONFIG_TFM_IMAGE_VERSION_NS}
           -s ${CONFIG_TFM_IMAGE_SECURITY_COUNTER}
           --boot-record NSPE #REVIEW: Need check option in tfm
+          ${tfm_ns_rsip_tlv}
           ${td}/app_pad.bin
           ${td}/app_signed.bin
     COMMAND ${CMAKE_COMMAND} -E copy

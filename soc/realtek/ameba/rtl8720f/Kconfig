@@ -19,3 +19,11 @@ config SOC_SERIES_RTL8720F
 	select SOC_EARLY_RESET_HOOK
 	select SOC_AMEBA_HAS_SECTION_RENAME
 	# No SERIAL_ASYNC_WITH_ERETI: the UART has no UART_REToThreConfig().
+
+config AMEBA_RSIP_CFG_TYPE_IN_TLV
+	hex
+	default 0x00A2
+	depends on SOC_SERIES_RTL8720F
+	help
+	  MCUboot TLV type carrying the manifest's RSIPConfig (RSIP mode per
+	  image and GCM tag length), from which TF-M BL2 sets the RSIP OTF.

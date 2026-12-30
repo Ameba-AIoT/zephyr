@@ -27,10 +27,15 @@ if(BIN_FILES)
   include(${CMAKE_CURRENT_LIST_DIR}/../common/floader_sboot.cmake)
 
   if(CONFIG_TFM_BL2)
+    # The TLVs TF-M BL2 reads the RSIP settings from (boot_prepare.c)
+    set_property(TARGET zephyr_property_target APPEND PROPERTY TFM_CMAKE_OPTIONS
+      -DCONFIG_AMEBA_RSIP_IV_TYPE_IN_TLV=${CONFIG_AMEBA_RSIP_IV_TYPE_IN_TLV}
+      -DCONFIG_AMEBA_RSIP_CFG_TYPE_IN_TLV=${CONFIG_AMEBA_RSIP_CFG_TYPE_IN_TLV})
+
     # Package the KM55NS blob and Zephyr NS image as one signed app.bin
     set(ameba_prj_name RTL8720F)
     file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project)
-    file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/manifest.json5 DESTINATION ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project/)
+    configure_file(${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/manifest.json5 ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project/manifest.json5 COPYONLY)
     file(COPY ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/${CONFIG_SOC_SERIES}/ameba_layout.ld DESTINATION ${CMAKE_BINARY_DIR}/${ameba_prj_name}_gcc_project/)
     execute_process(COMMAND_ERROR_IS_FATAL ANY
       COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_HAL_REALTEK_MODULE_DIR}/ameba/scripts/axf2bin.py helper manifest-fmt
